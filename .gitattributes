@@ -5,3 +5,6 @@
 
 *.whl binary
 *.pyz binary
+
+# Unified diff context includes a leading space on empty lines.
+tools/slurm-node-access.patch whitespace=-blank-at-eol

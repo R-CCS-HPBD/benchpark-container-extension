@@ -64,7 +64,17 @@ def preparation_needs(spec):
     legacy = spec.get('dependency_policy') == DEPENDENCY_POLICY
     pip = legacy or bool(spec.get('requirements'))
     python = pip or bool(spec.get('protected_packages') or spec.get('smoke_imports'))
+    # For the opt-in stack route collect the existing Python inventory/freeze
+    # even when the Benchmark needs no additional Python packages.
+    if 'software_stack' in spec:
+        python = python or 'python' in (spec.get('benchmark_image_build') or spec.get('image_build', {})).get('tools', {})
     return {'python': python, 'pip': pip}
+
+
+def execution_tools(spec):
+    """Tools of the selected execution image, after an optional setup build."""
+    build = spec.get("benchmark_image_build") or spec.get("image_build")
+    return container_tools(build["tools"] if build is not None else spec["base"]["tools"])
 
 
 def validate_preparation(spec):
@@ -72,7 +82,7 @@ def validate_preparation(spec):
     if spec.get('dependency_policy') not in (PREPARATION_POLICY, DEPENDENCY_POLICY):
         raise ValidationError('Unknown/missing dependency policy; generate a new experiment')
     needs = preparation_needs(spec)
-    tools = container_tools(spec['base']['tools'])
+    tools = execution_tools(spec)
     if needs['python']:
         base_tools(tools)
     return needs
@@ -96,11 +106,16 @@ def validate_environment(environment, python_required):
 
 
 
+def validate_setup_timeout(timeout):
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 7 * 86400:
+        raise ValidationError("Invalid setup timeout_seconds")
+
+
 def runtime_settings(value):
-    strict(value, ('runtime', 'executable', 'worker_python', 'image_cache', 'gpu', 'backend_options'),
+    strict(value, ('runtime', 'executable', 'worker_python', 'image_cache', 'gpu', 'backend_options', 'providers', 'image_policy'),
            'System execution', ('runtime', 'executable', 'worker_python', 'image_cache'))
     from .backends.registry import backend_class
-    backend = backend_class(value['runtime'])
+    backend = backend_class(value['runtime'], value.get('providers', []))
     if not isinstance(value.get('backend_options', {}), dict):
         raise ValidationError('backend_options must be a System mapping')
     for key in ('executable', 'worker_python'):
@@ -110,6 +125,8 @@ def runtime_settings(value):
     if value.get('gpu', 'none') not in ('none', 'nvidia', 'amd'):
         raise ValidationError('Unknown GPU passthrough policy')
     result = dict(value, gpu=value.get('gpu', 'none'))
+    from .acquisition import validate_policy
+    validate_policy(result.get('image_policy', 'cache'), backend)
     backend.validate_config(result)
     if result['gpu'] not in backend.capabilities.accelerators:
         raise ValidationError('Selected runtime does not support the requested GPU policy')
@@ -144,6 +161,21 @@ def validate_accelerator_contract(plan):
     Older saved plans without this field keep their original execution contract.
     A present field cannot silently contradict the concrete plan parameters.
     """
+    runtime_selection = plan.get("runtime_selection", {})
+    if isinstance(runtime_selection, dict) and "gpu_passthrough_policy" in runtime_selection:
+        policy = runtime_selection["gpu_passthrough_policy"]
+        if (not isinstance(policy, dict)
+                or set(policy) != {"schema_version", "selection_origin", "system_gpu", "selected"}
+                or type(policy["schema_version"]) is not int
+                or policy["schema_version"] != 1
+                or policy["selection_origin"] != "operator-explicit"
+                or policy["system_gpu"] not in ("none", "amd", "nvidia")
+                or policy["selected"] != "none"
+                or "accelerator_selection" not in plan
+                or plan["accelerator_selection"] is not None
+                or plan["runtime"].get("gpu") != "none"
+                or plan.get("parallel") is not None):
+            raise ValidationError("Invalid explicit GPU passthrough policy")
     if 'accelerator_selection' not in plan:
         return  # Legacy plan; do not pretend it declared the v1.3 contract.
     selection = plan['accelerator_selection']
@@ -184,3 +216,44 @@ def validate_accelerator_contract(plan):
         raise ValidationError('System/runtime accelerator differs from the resolved selection')
     if image.get('accelerator') != vendor:
         raise ValidationError('Image accelerator differs from the resolved selection')
+
+
+# Schema-3 lifecycle validation stays pure: no builder/backend initialization.
+SETUP_LIFECYCLE = "ramble-setup-v1"
+STACK_VALIDATION_A = "ramble-setup-stack-validation-a2"
+
+
+BENCHMARK_GENERATION = "ramble-setup-stack-validation-a2-generation-b1"
+
+
+def uses_stack_validation(spec):
+    return spec.get("preparation_lifecycle") in (STACK_VALIDATION_A, BENCHMARK_GENERATION)
+
+
+def validate_setup_contract(spec):
+    if "software_stack" in spec:
+        from .stack_contract import validate_frozen_stack
+        validate_frozen_stack(spec)
+    elif "benchmark_image_build" in spec:
+        raise ValidationError("Benchmark image build requires a fixed Software Stack")
+    if "image_publish" in spec:
+        from .catalog_publication import validate_publication
+        validate_publication(spec["image_publish"])
+    if "image_build" in spec:
+        from .image_build import validate_frozen_build
+        validate_frozen_build(spec["image_build"], spec.get("resources", {}), spec["runtime"])
+    if uses_stack_validation(spec):
+        if "software_stack" not in spec or not spec["runtime"].get("backend_options", {}).get("rootfs"):
+            raise ValidationError("Stack validation A requires a Software Stack and Disposable rootfs")
+    elif spec.get("preparation_lifecycle") != SETUP_LIFECYCLE:
+        raise ValidationError("Execution schema 3 requires ramble-setup-v1")
+    options = spec.get("setup")
+    strict(options, ("offline", "timeout_seconds"), "setup", ("offline", "timeout_seconds"))
+    if type(options["offline"]) is not bool:
+        raise ValidationError("setup.offline must be boolean")
+    timeout = options["timeout_seconds"]
+    validate_setup_timeout(timeout)
+    if spec.get("runtime", {}).get("image_policy", "cache") != "cache":
+        raise ValidationError("Setup lifecycle requires retained image_policy=cache; no run-time pull")
+    if spec.get("base", {}).get("platform") not in ("linux/amd64", "linux/arm64"):
+        raise ValidationError("Setup requires an explicit target platform")

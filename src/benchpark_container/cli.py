@@ -17,6 +17,8 @@ def setup_parser(parser):
         p = sub.add_parser(verb); p.add_argument("record", type=Path)
     p = sub.add_parser("list"); p.add_argument("root", type=Path)
     p = sub.add_parser("diff"); p.add_argument("left", type=Path); p.add_argument("right", type=Path)
+    p.add_argument("--require-same-effective-environment", action="store_true",
+                   help="Require matching verified managed inputs and execution settings for two completed disposable runs")
     for verb in ("export", "write"):
         p = sub.add_parser(verb, help="Export an existing record; does not reconstruct unobserved runs")
         p.add_argument("record", type=Path); p.add_argument("--output", type=Path, required=True)
@@ -46,6 +48,10 @@ def load_record(path):
             raise ValidationError("CER record checksum mismatch")
     elif data.get("status") not in ("RUNNING",):
         raise ValidationError("Unsealed final CER")
+    from .environment_snapshot import validate_environment_binding
+    validate_environment_binding(data["resolved"].get("base", {}))
+    from .setup_environment import verify_cer_prepared
+    verify_cer_prepared(data)
     return data
 
 
@@ -55,28 +61,35 @@ def verify_recorded_files(record_path, data):
     if path.is_dir():
         path=path / ("cer.json" if (path / "cer.json").is_file() else "started.json")
     root=path.parent.resolve()
-    checked=0
-    for rel, meta in (data.get("files") or {}).items():
-        rel_path=Path(rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            raise ValidationError("Unsafe CER file path: " + str(rel))
-        lexical=root
-        for part in rel_path.parts:
-            lexical=lexical / part
-            if lexical.is_symlink():
-                raise ValidationError("CER recorded file symlink: " + str(rel))
-        target=lexical.resolve()
-        if root not in target.parents and target != root:
-            raise ValidationError("CER file escapes attempt directory: " + str(rel))
-        if not target.is_file() or target.is_symlink():
-            raise ValidationError("CER recorded file missing/not regular: " + str(rel))
-        if target.stat().st_size != int(meta.get("bytes", -1)):
-            raise ValidationError("CER recorded file size mismatch: " + str(rel))
-        if sha256(target) != meta.get("sha256"):
-            raise ValidationError("CER recorded file checksum mismatch: " + str(rel))
-        if "executable" in meta and bool(target.stat().st_mode & 0o111) != meta["executable"]:
-            raise ValidationError("CER recorded executable mode mismatch: " + str(rel))
-        checked += 1
+    # One validator for CER collection and verification: includes Symlink hops.
+    from .cer.evidence import validate_files, validate_directory_symlinks
+    files = data.get("files") or {}
+    validate_files(root, files)
+    validate_directory_symlinks(root, data.get("observed", {}))
+    for rel, meta in files.items():
+        if "executable" in meta:
+            target = (root / rel).resolve(strict=True)
+            if bool(target.stat().st_mode & 0o111) != meta["executable"]:
+                raise ValidationError("CER recorded executable mode mismatch: " + rel)
+    checked = len(files)
+    reference = data.get("observed", {}).get("prepared_environment")
+    if reference:
+        from .setup_environment import _validate_record
+        prepared_path = root / reference["record"]
+        prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
+        _validate_record(prepared, data["resolved"])
+        if (prepared["record_sha256"] != reference["record_sha256"]
+                or prepared["lock_sha256"] != reference["lock_sha256"]):
+            raise ValidationError("CER prepared environment reference mismatch")
+        from .disposable_inputs import is_disposable, verify_archived_environment
+        if is_disposable(data["resolved"]) and data.get("status") == "COMPLETED":
+            verify_archived_environment(root, data, prepared)
+        if reference.get("evidence_root") != "source-evidence/prepared-environment":
+            raise ValidationError("CER prepared evidence root mismatch")
+        for rel, expected in prepared["files"].items():
+            kept = data["files"].get(reference["evidence_root"] + "/" + rel)
+            if kept is None or any(kept.get(k) != v for k, v in expected.items()):
+                raise ValidationError("CER lacks original preparation evidence: " + rel)
     return checked
 
 
@@ -105,8 +118,13 @@ def command(args):
                     "run_id": record["run_id"], "condition_id": record["condition_id"],
                     "status": record["status"] if target.exists() else "INCOMPLETE"})
         elif action == "diff":
-            result = {"differences": differences(load_record(args.left), load_record(args.right)),
-                      "equivalence": "not-classified"}
+            left, right = load_record(args.left), load_record(args.right)
+            result = {"differences": differences(left, right), "equivalence": "not-classified"}
+            if getattr(args, "require_same_effective_environment", False):
+                from .disposable_inputs import require_same_effective_environment
+                for path, record in ((args.left, left), (args.right, right)):
+                    verify_recorded_files(path, record)
+                result["managed_effective_environment_sha256"] = require_same_effective_environment(left, right)
         else:
             result = load_record(args.record)
             if action in ("export", "write"):

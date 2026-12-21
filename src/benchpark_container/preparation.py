@@ -8,6 +8,8 @@ Python, pip, a resolver, a
 package-manager binary, or a venv bootstrap.
 """
 import hashlib
+from contextlib import ExitStack
+import locale
 import json
 import os
 from pathlib import Path
@@ -17,7 +19,7 @@ import subprocess
 import time
 
 from .util import ValidationError, atomic_json
-from .backends.base import command_scope
+from .backends.base import command_scope, prepared_command
 from .reproducibility_rules import canonical
 from .contracts import (base_tools, container_tools, executable_value, validate_targets,
                         validate_preparation, validate_environment, DEPENDENCY_POLICY, ROOT, INPUTS,
@@ -89,16 +91,58 @@ print(json.dumps({"python":sys.version,"executable":sys.executable,"prefix":sys.
 '''
 
 
+
+class _SessionPreparationPort:
+    """Adapt the existing preparation command contract to one session."""
+
+    def __init__(self, session, evidence_name="preparation-session"):
+        self.session = session
+        self.evidence_name = evidence_name
+
+    def run(self, command, timeout, environment, pwd, log, check, **options):
+        try:
+            proc = self.session.run(command, timeout, environment, pwd,
+                                    merge_output=log is not None, **options)
+        except subprocess.TimeoutExpired as error:
+            if log is not None:
+                Path(log).write_bytes((error.output or b"") +
+                                      (error.stderr or b""))
+            raise
+        if log is not None:
+            Path(log).write_bytes(proc.stdout + proc.stderr)
+            stdout = stderr = None
+        else:
+            def decode(data):
+                return data.decode(locale.getpreferredencoding(False)).replace(
+                    "\\r\\n", "\\n").replace("\\r", "\\n")
+            stdout, stderr = decode(proc.stdout), decode(proc.stderr)
+        result = subprocess.CompletedProcess(list(command), proc.returncode,
+                                             stdout, stderr)
+        if check and result.returncode:
+            result.check_returncode()
+        return result, list(command)
+
+
+def _session_evidence(rt):
+    if isinstance(rt, _SessionPreparationPort):
+        return {"execution_scope": "container-session-command",
+                "session_command": "%s/%d.command.json"
+                                   % (rt.evidence_name, rt.session.index)}
+    return {}
+
+
 def _container_run(rt, image, scratch, inputs, mounts, command, timeout,
-                   environment=None, pwd=WORK, log=None, check=False):
+                   environment=None, pwd=WORK, log=None, check=False, **options):
     """Launch one command through the container runtime; never execute it natively."""
+    if isinstance(rt, _SessionPreparationPort):
+        return rt.run(command, timeout, environment, pwd, log, check, **options)
     argv = rt.argv(image, scratch, inputs, mounts, command, environment, pwd=pwd)
     stream = open(log, 'wb') if log is not None else None
     try:
-        with command_scope(rt, argv):
-            with subprocess.Popen(argv, stdout=stream or subprocess.PIPE,
+        with prepared_command(rt, argv) as prepared:
+            with subprocess.Popen(prepared.argv, stdout=stream or subprocess.PIPE,
                                   stderr=subprocess.STDOUT if stream else subprocess.PIPE,
-                                  text=stream is None, env=rt.host_env(), start_new_session=True) as child:
+                                  text=stream is None, env=prepared.host_environment, start_new_session=True) as child:
                 try:
                     stdout, stderr = child.communicate(timeout=timeout)
                 except BaseException as error:
@@ -138,12 +182,12 @@ def _capture(rt, image, scratch, inputs, mounts, command, timeout, environment, 
             return value.decode('utf-8', errors='replace') if isinstance(value, bytes) else value or ''
         stem.with_suffix('.stdout.log').write_text(text(error.stdout), encoding='utf-8')
         stem.with_suffix('.stderr.log').write_text(text(error.stderr), encoding='utf-8')
-        atomic_json(stem.with_suffix('.command.json'), {'argv': error.cmd, 'timeout_seconds': timeout, 'timed_out': True})
+        atomic_json(stem.with_suffix('.command.json'), {'argv': error.cmd, 'timeout_seconds': timeout, 'timed_out': True, **_session_evidence(rt)})
         raise EnvironmentBuildError('Common Base command timed out; see ' + str(stem),
             'BASE_PROBE_TIMEOUT', {'log': stem.name, 'timeout_seconds': timeout}) from error
     stem.with_suffix('.stdout.log').write_text(proc.stdout or '', encoding='utf-8')
     stem.with_suffix('.stderr.log').write_text(getattr(proc, 'stderr', '') or '', encoding='utf-8')
-    atomic_json(stem.with_suffix('.command.json'), {'argv': argv, 'exit_code': proc.returncode})
+    atomic_json(stem.with_suffix('.command.json'), {'argv': argv, 'exit_code': proc.returncode, **_session_evidence(rt)})
     if check and proc.returncode:
         raise EnvironmentBuildError('Common Base command failed; see ' + str(stem),
             'BASE_COMMAND_FAILED', {'command': argv, 'exit_code': proc.returncode, 'log': stem.name})
@@ -249,24 +293,75 @@ def dependency_check_delta(before, after):
     return sorted(set(after.get('issues', [])) - set(before.get('issues', [])))
 
 
-def validate_layer_inventory(base_packages, distributions, pins):
+def validate_layer_inventory(base_packages, distributions, pins,
+                             policy='legacy-base-pip-prefix-v1', protected_packages=None):
+    """Validate a private Python Layer against the immutable Common Base.
+
+    Non-locked/legacy paths must not shadow any Base distribution. Only an
+    explicit, correctly-versioned and hash-verified private lock may overlay
+    a *non-protected* Base distribution. The Common Base is never mutated.
+    """
+    if policy not in ('legacy-base-pip-prefix-v1', 'hashed-private-prefix-v1'):
+        raise EnvironmentBuildError('Unknown Python dependency install policy',
+                                    'UNKNOWN_DEPENDENCY_INSTALL_POLICY', {'policy': policy})
     base = {canonical(k): str(v) for k, v in (base_packages or {}).items()}
     fixed = {canonical(k): [str(x) for x in v] for k, v in (pins or {}).items()}
-    conflicts, unpinned = [], []
+    protected = {canonical(k) for k in (protected_packages or {})}
+    conflicts, unpinned, approved = [], [], []
     for item in distributions:
         name, version = canonical(item['name']), str(item['version'])
+        pinned = version in fixed.get(name, [])
         if name in base:
-            conflicts.append({'name': name, 'base_version': base[name], 'layer_version': version})
-        if version not in fixed.get(name, []):
+            delta = {'name': name, 'base_version': base[name], 'layer_version': version}
+            if policy == 'hashed-private-prefix-v1' and pinned and name not in protected:
+                approved.append(delta)
+            else:
+                conflicts.append(delta)
+        if not pinned:
             unpinned.append({'name': name, 'version': version})
     if conflicts:
-        raise EnvironmentBuildError('Python requirements shadow a distribution already supplied by the Common Base',
+        raise EnvironmentBuildError('Python requirements shadow a protected or unapproved Common Base distribution',
                                     'BASE_VERSION_CONFLICT', {'conflicts': conflicts})
-    if unpinned:
+    if unpinned and policy == 'hashed-private-prefix-v1':
         raise EnvironmentBuildError('Unpinned additional/transitive dependencies installed by Common Base pip',
                                     'UNPINNED_TRANSITIVE_DEPENDENCY', {'packages': unpinned})
-    return {'status': 'passed', 'validated_additions': len(distributions),
-            'base_shadow_conflicts': [], 'unpinned_additions': []}
+    return {'status': 'different' if unpinned else 'passed',
+            'validated_additions': len(distributions) - len(unpinned),
+            'base_shadow_conflicts': [], 'approved_base_shadows': approved,
+            'unpinned_additions': unpinned}
+
+
+def compare_observed_pins(packages, pins):
+    """Report observed versions against declared version candidates.
+
+    Static pins may include conditional requirements and constraints.
+    Absence alone does not establish an installation failure.
+    """
+    observed = {canonical(k): str(v) for k, v in packages.items()}
+    rows = {}
+    for name, versions in sorted((pins or {}).items()):
+        name = canonical(name)
+        expected = sorted(set(str(v) for v in versions))
+        actual = observed.get(name)
+        status = (
+            'not-observed' if actual is None else
+            'match' if actual in expected else 'different')
+        rows[name] = {
+            'expected': expected,
+            'observed': actual,
+            'status': status,
+        }
+    states = {row['status'] for row in rows.values()}
+    status = (
+        'different' if 'different' in states else
+        'partial' if 'not-observed' in states else
+        'matched' if rows else 'not-requested')
+    return {
+        'status': status,
+        'scope': 'declared-version-candidates',
+        'markers_evaluated': False,
+        'packages': rows,
+    }
 
 
 def _safe_log_name(index, relative):
@@ -291,7 +386,70 @@ def _prefix_activation(info, before):
     }
 
 
-def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeout):
+def collect_pip_freeze(rt, image, scratch, inputs, mounts,
+                       python, timeout, environment):
+    """Observe the constructed Python environment without installing anything."""
+    from .util import check_no_secrets
+
+    command = [python, '-m', 'pip', '--disable-pip-version-check',
+               'freeze', '--all']
+    result = {
+        'status': 'unavailable',
+        'command': command,
+        'scope': 'constructed-python-environment',
+    }
+    options = (
+        {'private_output': True, 'terminal_observation': True}
+        if isinstance(rt, _SessionPreparationPort) else {})
+    try:
+        proc, _ = _container_run(
+            rt, image, scratch, inputs, mounts, command,
+            min(timeout, 120), environment=environment, **options)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        result['error_type'] = type(error).__name__
+        return result
+
+    result['exit_code'] = proc.returncode
+    if proc.returncode != 0:
+        return result
+
+    output = proc.stdout
+    if not isinstance(output, str):
+        result['reason'] = 'unexpected-output-type'
+        return result
+
+    lines = []
+    omitted = 0
+    for line in output.splitlines(keepends=True):
+        value = line.rstrip('\r\n')
+        # A package version pin is not a credential assignment.
+        pin = re.fullmatch(
+            r'[A-Za-z0-9][A-Za-z0-9._-]*==v?[0-9][A-Za-z0-9._+!-]*',
+            value)
+        if not pin:
+            try:
+                check_no_secrets(value)
+                if '://' in value and (
+                        '?' in value or re.search(r'://[^/\s]*@', value)):
+                    raise ValidationError('Potential credential-bearing URL')
+            except ValueError:
+                omitted += 1
+                continue
+        lines.append(line)
+
+    result['omitted_lines'] = omitted
+    if omitted and not lines:
+        result['status'] = 'withheld'
+        return result
+
+    result.update(status='partial' if omitted else 'collected',
+                  text=''.join(lines))
+    return result
+
+
+
+def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeout,
+                        *, session_factory=None, final_session=None):
     """Prepare declared per-experiment additions with tools from the selected Base.
 
     Bash is common to all execution. Python inspection and pip are requested
@@ -311,133 +469,227 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
     }
     out = attempt / 'environment.json'
     try:
-        needs = validate_preparation(spec)
-        result['required_tools'] = needs
-        requested = container_tools(spec['base']['tools'])
-        validate_environment(spec.get('environment', {}), needs['python'])
-        # Frozen old plans retain their pre-change preparation environment.
-        env = {} if spec['dependency_policy'] == DEPENDENCY_POLICY else dict(spec.get('environment', {}))
-        if needs['python']:
-            env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
-        tools_dir = scratch / 'tools'
-        tools_dir.mkdir()
-        result['phase'] = 'tool-preflight'
-        if needs['python']:
-            tools, package_manager = preflight_tools(
-                rt, image, scratch, inputs, mounts, requested, timeout, env, attempt,
-                require_pip=needs['pip'])
+        with ExitStack() as stack:
+            needs = validate_preparation(spec)
+            result['required_tools'] = needs
+            from .contracts import execution_tools
+            requested = execution_tools(spec)
+            validate_environment(spec.get('environment', {}), needs['python'])
+            # Frozen old plans retain their pre-change preparation environment.
+            env = {} if spec['dependency_policy'] == DEPENDENCY_POLICY else dict(spec.get('environment', {}))
+
+            offline = spec.get('setup', {}).get('offline', False)
+            if 'setup' in spec:
+                result['acquisition_policy'] = {
+                    'mode': 'offline' if offline else 'online',
+                    'managed_resources': 'local-only' if offline else 'fetch-missing',
+                    'pip_index': 'disabled' if offline else 'configured',
+                    'recipe_network_isolation': 'not-guaranteed',
+                }
+            if offline:
+                env.update(PIP_NO_INDEX='1', PIP_DISABLE_PIP_VERSION_CHECK='1')
+            if needs['python']:
+                env.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+            tools_dir = scratch / 'tools'
+            tools_dir.mkdir()
+            if session_factory is not None:
+                shell = container_tools(requested)['shell']
+                validate_targets(mounts, (shell,), concrete=True)
+                result['phase'] = 'session-startup'
+                result['execution_transport'] = {
+                    'kind': 'fifo-session-v1',
+                    'command_scope': 'container-session-command',
+                    'evidence': 'preparation-session',
+                }
+                rt = _SessionPreparationPort(stack.enter_context(
+                    session_factory(rt, image, scratch, inputs, mounts,
+                                    shell, timeout, attempt / 'preparation-session')))
+            result['phase'] = 'tool-preflight'
+            if needs['python']:
+                tools, package_manager = preflight_tools(
+                    rt, image, scratch, inputs, mounts, requested, timeout, env, attempt,
+                    require_pip=needs['pip'])
+                if needs['pip']:
+                    result['package_manager'] = package_manager
+            else:
+                tools = preflight_shell(rt, image, scratch, inputs, mounts, requested, timeout, env, attempt)
+            result['tools'] = tools
+            activation = {'BPCE_BASE_SHELL': tools['shell'], 'BPCE_PREFIX': TOOLS_PREFIX}
+
+            if needs['python']:
+                python = tools['python']
+                activation.update(BPCE_BASE_PYTHON=python,
+                                  PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+                result['phase'] = 'base-inspection'
+                protected = spec.get('protected_packages', {})
+                before = _inspect(rt, image, scratch, inputs, mounts, python,
+                    protected.values(), timeout, env, log_stem=attempt / 'base-inspection')
+                result['base'] = before
+                for package in protected:
+                    if canonical(package) not in before['packages']:
+                        raise EnvironmentBuildError('Required Base package is absent: ' + package, 'PROTECTED_BASE_MISSING')
+                base_path = before['path']
+            else:
+                base_path = tools['path']
+
             if needs['pip']:
-                result['package_manager'] = package_manager
-        else:
-            tools = preflight_shell(rt, image, scratch, inputs, mounts, requested, timeout, env, attempt)
-        result['tools'] = tools
-        activation = {'BPCE_BASE_SHELL': tools['shell'], 'BPCE_PREFIX': TOOLS_PREFIX}
+                prefix = scratch / 'python'
+                prefix.mkdir()
+                pip = package_manager['command']
+                result['phase'] = 'base-dependency-baseline'
+                baseline = _pip_check(rt, image, scratch, inputs, mounts, pip, timeout, env,
+                                      attempt / 'pip-check-before.log')
+                result['dependency_check_before'] = baseline
 
-        if needs['python']:
-            python = tools['python']
-            activation.update(BPCE_BASE_PYTHON=python,
-                              PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
-            result['phase'] = 'base-inspection'
-            protected = spec.get('protected_packages', {})
-            before = _inspect(rt, image, scratch, inputs, mounts, python,
-                protected.values(), timeout, env, log_stem=attempt / 'base-inspection')
-            result['base'] = before
-            for package in protected:
-                if canonical(package) not in before['packages']:
-                    raise EnvironmentBuildError('Required Base package is absent: ' + package, 'PROTECTED_BASE_MISSING')
-            base_path = before['path']
-        else:
-            base_path = tools['path']
-
-        if needs['pip']:
-            prefix = scratch / 'python'
-            prefix.mkdir()
-            pip = package_manager['command']
-            result['phase'] = 'base-dependency-baseline'
-            baseline = _pip_check(rt, image, scratch, inputs, mounts, pip, timeout, env,
-                                  attempt / 'pip-check-before.log')
-            result['dependency_check_before'] = baseline
-
-        if spec.get('setup_scripts'):
-            activation['PATH'] = TOOLS_PREFIX + '/bin' + (':' + base_path if base_path else '')
-        setup_env = dict(env, **activation)
-        result['phase'] = 'setup-scripts'
-        for index, rel in enumerate(spec.get('setup_scripts', []), 1):
-            if not rel.startswith('inputs/') or '..' in Path(rel).parts:
-                raise EnvironmentBuildError('Invalid setup script path: ' + rel, 'SETUP_SCRIPT_INVALID')
-            command = [tools['shell'], INPUTS + '/' + rel[len('inputs/'):]]
-            name = _safe_log_name(index, rel)
-            try:
-                proc, argv = _container_run(rt, image, scratch, inputs, mounts, command, timeout,
-                                           environment=setup_env, pwd=INPUTS, log=attempt / name)
-            except subprocess.TimeoutExpired as error:
-                result['setup_commands'].append({'resource': rel, 'command': error.cmd,
-                                                'log': name, 'timed_out': True})
-                raise EnvironmentBuildError('Setup script timed out: ' + rel,
-                                            'SETUP_SCRIPT_TIMEOUT') from error
-            result['setup_commands'].append({'resource': rel, 'command': argv, 'log': name,
-                                            'exit_code': proc.returncode})
-            if proc.returncode:
-                raise EnvironmentBuildError('Setup script failed: ' + rel, 'SETUP_SCRIPT_FAILED',
-                                            {'exit_code': proc.returncode})
-        result['tools_layer'] = tree_identity(tools_dir)
-
-        if needs['pip']:
-            result['phase'] = 'dependency-installation'
-            if spec.get('requirements'):
-                command = pip + ['install', '--prefix', PYTHON_PREFIX]
-                for rel in spec['requirements']:
-                    if not rel.startswith('inputs/') or '..' in Path(rel).parts:
-                        raise EnvironmentBuildError('Invalid staged requirements path: ' + rel)
-                    command += ['--requirement', INPUTS + '/' + rel[len('inputs/'):]]
-                proc, argv = _container_run(rt, image, scratch, inputs, mounts, command, timeout,
-                                           environment=env, pwd=INPUTS, log=attempt / 'pip-install.log')
-                result['install_commands'].append(argv)
+            if spec.get('setup_scripts'):
+                activation['PATH'] = TOOLS_PREFIX + '/bin' + (':' + base_path if base_path else '')
+            setup_env = dict(env, **activation)
+            result['phase'] = 'setup-scripts'
+            for index, rel in enumerate(spec.get('setup_scripts', []), 1):
+                if not rel.startswith('inputs/') or '..' in Path(rel).parts:
+                    raise EnvironmentBuildError('Invalid setup script path: ' + rel, 'SETUP_SCRIPT_INVALID')
+                command = [tools['shell'], INPUTS + '/' + rel[len('inputs/'):]]
+                name = _safe_log_name(index, rel)
+                try:
+                    proc, argv = _container_run(rt, image, scratch, inputs, mounts, command, timeout,
+                                               environment=setup_env, pwd=INPUTS, log=attempt / name)
+                except subprocess.TimeoutExpired as error:
+                    result['setup_commands'].append({'resource': rel, 'command': error.cmd,
+                                                    'log': name, 'timed_out': True})
+                    raise EnvironmentBuildError('Setup script timed out: ' + rel,
+                                                'SETUP_SCRIPT_TIMEOUT') from error
+                result['setup_commands'].append({'resource': rel, 'command': argv, 'log': name,
+                                                'exit_code': proc.returncode})
                 if proc.returncode:
-                    raise EnvironmentBuildError('Common Base pip dependency installation failed; see pip-install.log',
-                                                'DEPENDENCY_INSTALL_FAILED', {'exit_code': proc.returncode})
-            else:  # Only a frozen legacy plan requests pip without requirements.
-                (attempt / 'pip-install.log').write_text('No additional Python requirements.\n')
-            result['phase'] = 'dependency-layer-validation'
-            layer = _inspect(rt, image, scratch, inputs, mounts, python, [], timeout, env,
-                             layer=PYTHON_PREFIX, log_stem=attempt / 'prefix-inspection')
-            atomic_json(attempt / 'layer-inventory.json', layer)
-            result['resolved_additions'] = layer['distributions']
-            result['validation'] = validate_layer_inventory(
-                before['packages'], layer['distributions'], spec.get('requirement_pins', {}))
-            activation.update(_prefix_activation(layer, before))
-            active = dict(env, **activation)
-            result['phase'] = 'dependency-check'
-            after_check = _pip_check(rt, image, scratch, inputs, mounts, pip, timeout, active,
-                                     attempt / 'pip-check-after.log')
-            result['dependency_check_after'] = after_check
-            delta = dependency_check_delta(baseline, after_check)
-            result['dependency_check_delta'] = {
-                'new_issues': delta, 'baseline_exit_code': baseline['exit_code'],
-                'after_exit_code': after_check['exit_code'],
-            }
-            if delta:
-                raise EnvironmentBuildError('Additional requirements introduced dependency conflicts',
-                                            'DEPENDENCY_CHECK_FAILED', {'new_issues': delta})
-            result['prefix_identity'] = tree_identity(prefix)
+                    raise EnvironmentBuildError('Setup script failed: ' + rel, 'SETUP_SCRIPT_FAILED',
+                                                {'exit_code': proc.returncode})
+            result['tools_layer'] = tree_identity(tools_dir)
 
-        result['runtime_environment'] = activation
-        if needs['python']:
-            result['phase'] = 'import-validation'
-            modules = list(dict.fromkeys(list(protected.values()) + spec.get('smoke_imports', [])))
-            after = _inspect(rt, image, scratch, inputs, mounts, python, modules, timeout,
-                             dict(env, **activation), log_stem=attempt / 'active-inspection')
-            result['constructed'] = after
-            for package, module in protected.items():
-                if (after['packages'].get(canonical(package)) != before['packages'][canonical(package)]
-                        or after['imports'].get(module) != before['imports'].get(module)):
-                    raise EnvironmentBuildError('Base package/import changed: ' + package, 'PROTECTED_BASE_SHADOW')
-            result['protected_validation'] = 'passed' if protected else 'not-requested'
-            result['import_validation'] = {'status': 'passed', 'modules': modules} if modules else {'status': 'not-requested'}
-        result.update(state='ready', phase='complete',
-                      software_preparation='completed' if any((spec.get('setup_scripts'), needs['python']))
-                      else 'not-requested')
-        return result
+            if needs['pip']:
+                result['phase'] = 'dependency-installation'
+                if spec.get('requirements'):
+                    command = pip + ['install', '--prefix', PYTHON_PREFIX]
+                    if offline:
+                        command += ['--no-index']
+                    # Private-prefix installs must not ask pip to uninstall packages
+                    # from an immutable Base SIF. A fully hashed *.lock.txt is a
+                    # closed installation input: pip must not resolve unpinned
+                    # transitive packages or replace protected Base components.
+                    locked_requirements = bool(spec.get('requirement_pins')) and all(
+                        Path(rel).name.endswith('.lock.txt') for rel in spec['requirements'])
+                    if locked_requirements:
+                        protected_names = {canonical(p) for p in spec.get('protected_packages', {})}
+                        pinned_names = {canonical(p) for p in spec['requirement_pins']}
+                        overlap = sorted(protected_names.intersection(pinned_names))
+                        if overlap:
+                            raise EnvironmentBuildError(
+                                'Protected Base package cannot be included in private requirements lock',
+                                'PROTECTED_BASE_REQUIREMENT_CONFLICT', {'packages': overlap})
+                        command += ['--ignore-installed', '--no-deps', '--only-binary=:all:', '--require-hashes']
+                    result['dependency_install_policy'] = (
+                        'hashed-private-prefix-v1' if locked_requirements else 'legacy-base-pip-prefix-v1')
+                    for rel in spec['requirements']:
+                        if not rel.startswith('inputs/') or '..' in Path(rel).parts:
+                            raise EnvironmentBuildError('Invalid staged requirements path: ' + rel)
+                        command += ['--requirement', INPUTS + '/' + rel[len('inputs/'):]]
+                    proc, argv = _container_run(rt, image, scratch, inputs, mounts, command, timeout,
+                                               environment=env, pwd=INPUTS, log=attempt / 'pip-install.log')
+                    result['install_commands'].append(argv)
+                    if proc.returncode:
+                        raise EnvironmentBuildError('Common Base pip dependency installation failed; see pip-install.log',
+                                                    'DEPENDENCY_INSTALL_FAILED', {'exit_code': proc.returncode})
+                else:  # Only a frozen legacy plan requests pip without requirements.
+                    (attempt / 'pip-install.log').write_text('No additional Python requirements.\n')
+            if final_session is not None:
+                stack.close()
+                rt, scratch = stack.enter_context(final_session(tools['shell']))
+                env.update(spec.get('environment', {}))
+            if needs['pip']:
+                result['phase'] = 'dependency-layer-validation'
+                layer = _inspect(rt, image, scratch, inputs, mounts, python, [], timeout, env,
+                                 layer=PYTHON_PREFIX, log_stem=attempt / 'prefix-inspection')
+                atomic_json(attempt / 'layer-inventory.json', layer)
+                result['resolved_additions'] = layer['distributions']
+                result['validation'] = validate_layer_inventory(
+                    before['packages'], layer['distributions'], spec.get('requirement_pins', {}),
+                    policy=result.get('dependency_install_policy', 'legacy-base-pip-prefix-v1'),
+                    protected_packages=spec.get('protected_packages', {}))
+                activation.update(_prefix_activation(layer, before))
+                active = dict(env, **activation)
+                result['phase'] = 'dependency-check'
+                after_check = _pip_check(rt, image, scratch, inputs, mounts, pip, timeout, active,
+                                         attempt / 'pip-check-after.log')
+                result['dependency_check_after'] = after_check
+                delta = dependency_check_delta(baseline, after_check)
+                result['dependency_check_delta'] = {
+                    'new_issues': delta, 'baseline_exit_code': baseline['exit_code'],
+                    'after_exit_code': after_check['exit_code'],
+                }
+                if delta:
+                    raise EnvironmentBuildError('Additional requirements introduced dependency conflicts',
+                                                'DEPENDENCY_CHECK_FAILED', {'new_issues': delta})
+                result['prefix_identity'] = tree_identity(prefix)
+
+            result['runtime_environment'] = activation
+
+            result['pip_freeze'] = {
+                'status': 'not-applicable',
+                'reason': 'python-not-requested',
+            }
+            if needs['python']:
+                result['phase'] = 'import-validation'
+                modules = list(dict.fromkeys(list(protected.values()) + spec.get('smoke_imports', [])))
+                after = _inspect(rt, image, scratch, inputs, mounts, python, modules, timeout,
+                                 dict(env, **activation), log_stem=attempt / 'active-inspection')
+                result['constructed'] = after
+                result['requirement_comparison'] = compare_observed_pins(
+                    after['packages'], spec.get('requirement_pins', {}))
+                result['pip_freeze'] = collect_pip_freeze(
+                    rt, image, scratch, inputs, mounts, python, timeout,
+                    dict(env, **activation))
+
+                freeze = result['pip_freeze']
+                text = freeze.pop('text', None)
+                if text is not None:
+                    payload = text.encode('utf-8')
+                    try:
+                        with (attempt / 'pip-freeze.txt').open('xb') as fp:
+                            fp.write(payload)
+                    except OSError as error:
+                        freeze.update(status='unavailable',
+                                      error_type=type(error).__name__)
+                    else:
+                        freeze.update(
+                            file='pip-freeze.txt',
+                            sha256=hashlib.sha256(payload).hexdigest(),
+                            bytes=len(payload))
+                for package, module in protected.items():
+                    if (after['packages'].get(canonical(package)) != before['packages'][canonical(package)]
+                            or after['imports'].get(module) != before['imports'].get(module)):
+                        raise EnvironmentBuildError('Base package/import changed: ' + package, 'PROTECTED_BASE_SHADOW')
+                result['protected_validation'] = 'passed' if protected else 'not-requested'
+                result['import_validation'] = {'status': 'passed', 'modules': modules} if modules else {'status': 'not-requested'}
+            if 'software_stack' in spec:
+                result['phase'] = 'software-stack-validation'
+                checks = spec['image_build']['checks']
+                for i, argv in enumerate(checks):
+                    if spec['software_stack']['schema_version'] == 2:
+                        # Use the same fixed bytes from the verified read-only inputs,
+                        # not a potentially shadowed copy in a derived rootfs.
+                        argv = argv[:-1] + ['/bpce/inputs/' + spec['software_stack']['version_file']]
+                    _capture(rt, image, scratch, inputs, mounts, argv, timeout,
+                             dict(env, **activation), attempt / ('software-stack-check-%d' % i))
+                result['software_stack_validation'] = {'status': 'passed', 'checks': len(checks)}
+                if final_session is not None and 'benchmark_image_build' in spec:
+                    recipe_checks = spec['benchmark_image_build']['checks']
+                    for index, argv in enumerate(recipe_checks):
+                        _capture(rt, image, scratch, inputs, mounts, argv, timeout, dict(env, **activation),
+                                 attempt / ('benchmark-image-check-%d' % index))
+                    result['benchmark_image_validation'] = {'status': 'passed', 'checks': len(recipe_checks)}
+            result.update(state='ready', phase='complete',
+                          software_preparation='completed' if any((spec.get('setup_scripts'), needs['python']))
+                          else 'not-requested')
+            return result
     except BaseException as error:
         result.update(state='failed', error_type=type(error).__name__, error=str(error),
                       error_code=getattr(error, 'code', 'ENVIRONMENT_BUILD_FAILED'),

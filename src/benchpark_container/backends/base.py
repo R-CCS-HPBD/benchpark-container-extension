@@ -16,6 +16,27 @@ API_VERSION = 1
 GPU_ENV = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
+def gpu_environment(environment, disposable_accelerator=None):
+    """Apply existing allocation masks; keep an explicitly selected UUID subset."""
+    masks = {key: os.environ[key] for key in GPU_ENV if key in os.environ}
+    keys = {"nvidia": ("CUDA_VISIBLE_DEVICES",), "amd": ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
+    for key in keys.get(disposable_accelerator, ()):
+        requested = environment.get(key)
+        allocated = masks.get(key)
+        if any(v is not None and v.strip() in ("", "-1") for v in (requested, allocated)):
+            raise ValidationError(f"Requested {disposable_accelerator} accelerator is hidden by {key}")
+        if requested is None or allocated is None or requested == allocated:
+            continue
+        # Ordinals can be local to an allocation. Compare only full identities.
+        wanted, available = requested.split(","), allocated.split(",")
+        if all(re.fullmatch(r"(?:GPU|MIG)-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", d)
+               for d in wanted + available):
+            if not set(wanted).issubset(available):
+                raise ValidationError(f"Requested GPU identity conflicts with {key}")
+            masks[key] = requested
+    return masks
+
+
 @dataclass(frozen=True)
 class ImageRef:
     kind: str
@@ -59,6 +80,7 @@ class ExecutionRequest:
     workdir: str
     command: tuple
     accelerator: str = "none"
+    invocation_id: str = None
 
     def __post_init__(self):
         object.__setattr__(self, "mounts", tuple(self.mounts))
@@ -87,6 +109,9 @@ class RuntimeCapabilities:
     readonly_mounts: bool = True
     working_directory: bool = True
     immutable_image: bool = True
+    readonly_overlay_formats: frozenset = frozenset()
+    image_build_formats: frozenset = frozenset()
+    preparation_session: bool = False
 
 
 def oci_reference(base):
@@ -125,9 +150,13 @@ class RuntimeBackend:
         self.cache = Path(self.settings["image_cache"]).resolve()
         self.events = []
         self.attempt = None
+        self.disposable_owned_roots = {}
+        self.disposable_plans = {}
 
     def attach_attempt(self, attempt):
         self.attempt = Path(attempt)
+        if "rootfs" in getattr(self, "settings", {}).get("backend_options", {}):
+            self.attempt = self.attempt.resolve(strict=True)
 
     def host_env(self):
         env = dict(os.environ)
@@ -150,10 +179,24 @@ class RuntimeBackend:
     def resolve_image(self, base, timeout):
         raise NotImplementedError
 
+    def resolve_local_image(self, base, timeout):
+        raise ValidationError("This backend has not declared offline image acquisition")
+
+    def load_prepared_image(self, base, prepared, timeout):
+        raise ValidationError("This backend has not declared prepared-image execution")
+
+    def image_build_command(self, output, definition, *, fakeroot):
+        raise ValidationError("Selected backend does not support image construction")
+
+    def check_built_image(self, path, platform, log, timeout):
+        raise ValidationError("Selected backend does not support built-image validation")
+
     def observe_image(self, image):
         return {"kind": image.kind, "identity": image.identity, **dict(image.details)}
 
     def validate_request(self, request):
+        if isinstance(request.image, ImageRef) and request.image.details.get("overlay") and request.image.details["overlay"].get("format") not in self.capabilities.readonly_overlay_formats:
+            raise ValidationError("Backend does not support the requested read-only Overlay")
         if request.accelerator not in self.capabilities.accelerators:
             raise ValidationError("Backend does not support the requested accelerator")
         if not self.capabilities.immutable_image:
@@ -165,10 +208,20 @@ class RuntimeBackend:
         if len({m.target for m in request.mounts}) != len(request.mounts):
             raise ValidationError("Duplicate mount targets are not allowed")
 
+    def execution_binding(self, request):
+        self.applied_binding = {
+            "schema_version": 1, "runtime": self.name,
+            "accelerator": request.accelerator,
+            "device_visibility": {k: request.environment[k] for k in GPU_ENV if k in request.environment},
+            "mount_count": len(request.mounts),
+            "basis": "backend-encoded-request", "device_use_verified": False,
+        }
+        return dict(self.applied_binding)
+
     def build_command(self, request):
         raise NotImplementedError
 
-    def argv(self, image, scratch, inputs, mounts, command, environment=None, pwd="/bpce/work"):
+    def argv(self, image, scratch, inputs, mounts, command, environment=None, pwd="/bpce/work", *, owner_script_sha256=None):
         """Compatibility adapter used by the unchanged preparation algorithm.
 
         The host HOME is intentionally not exposed to contained runtimes.
@@ -186,12 +239,62 @@ class RuntimeBackend:
         if Path(inputs).is_dir():
             all_mounts.append(Mount(str(Path(inputs).resolve()), "/bpce/inputs", True))
         all_mounts.extend(Mount(m["resolved_source"], m["target"], m["readonly"]) for m in mounts)
+        site_mounts = self.settings.get('backend_options', {}).get('site_mounts', [])
+        if site_mounts:
+            from ..contracts import validate_targets
+            validate_targets(list(mounts) + site_mounts, concrete=True)
+        for entry in site_mounts:
+            source = Path(entry['source'])
+            if not source.exists(): raise ValidationError('Required site mount is missing: '+str(source))
+            all_mounts.append(Mount(str(source.resolve()), entry['target'], entry['readonly']))
+        prefixes = getattr(self, "prepared_prefixes", ())
+        for mount in prefixes:
+            if (not isinstance(mount, Mount) or not mount.readonly
+                    or mount.target not in ("/bpce/tools", "/bpce/python")):
+                raise ValidationError("Invalid prepared internal prefix mount")
+        all_mounts.extend(prefixes)
+        handoff = getattr(self, "verified_input_handoff", None)
+        if handoff is not None:
+            receipt, verification_env = handoff
+            if (not isinstance(receipt, Mount) or not receipt.readonly
+                    or receipt.target != "/bpce/verified-inputs.json"):
+                raise ValidationError("Invalid internal verification mount")
+            all_mounts.append(receipt)
+        else:
+            verification_env = {}
+        if owner_script_sha256 is not None:
+            from ..contracts import BENCHMARK_SCRIPT
+            from ..util import sha256
+            script = scratch / "benchmark.sh"
+            if (script.is_symlink() or not script.is_file()
+                    or sha256(script) != owner_script_sha256):
+                raise ValidationError("Owner benchmark script changed")
+            target = BENCHMARK_SCRIPT
+            if any(m.target == target or target.startswith(m.target + "/")
+                   or m.target.startswith(target + "/") for m in all_mounts[1:]):
+                raise ValidationError("Owner benchmark script mount collision")
+            all_mounts.append(Mount(str(script), target, True))
         env = {k: str(v) for k, v in (environment or {}).items()}
+        for key in ("BPCE_VERIFIED_INPUTS", "BPCE_VERIFIED_INPUTS_SHA256"):
+            if key in env and env[key] != verification_env.get(key):
+                raise ValidationError("Override of internal verification environment")
+        env.update(verification_env)
         env.setdefault("XDG_CACHE_HOME", "/bpce/cache")
         env.setdefault("TMPDIR", "/bpce/tmp")
-        env.update({k: os.environ[k] for k in GPU_ENV if k in os.environ})
-        return self.build_command(ExecutionRequest(image, tuple(all_mounts), env, pwd,
-                    tuple(command), self.settings.get("gpu", "none")))
+        disposable = "rootfs" in self.settings.get("backend_options", {})
+        env.update(gpu_environment(env, self.settings.get("gpu") if disposable else None))
+        request = ExecutionRequest(image, tuple(all_mounts), env, pwd,
+                                   tuple(command), self.settings.get("gpu", "none"))
+        if "rootfs" in self.settings.get("backend_options", {}):
+            from ..disposable import plan_admission
+            (scratch / "home").mkdir(mode=0o700, exist_ok=True)
+            request = plan_admission(self, request)
+            try:
+                return self.build_command(request)
+            except BaseException:
+                self.disposable_plans.pop(request.invocation_id, None)
+                raise
+        return self.build_command(request)
 
     @contextmanager
     def command_scope(self, command):
@@ -210,3 +313,29 @@ def command_scope(runtime, command):
     else:
         with scope(command):
             yield
+
+
+@dataclass(frozen=True)
+class PreparedCommand:
+    """An argv valid only inside its context; cleanup belongs to that context."""
+    argv: tuple
+    host_environment: Mapping
+    host_cwd: str = None
+    _event: dict = field(default=None, repr=False, compare=False)
+
+    def report_outcome(self, code, state):
+        """Deliver the result before command scope decides how to release resources."""
+        if self._event is not None:
+            if "process_result" in self._event:
+                raise ValidationError("Duplicate disposable invocation outcome")
+            self._event["process_result"] = {"exit_code": code, "state": state}
+
+
+@contextmanager
+def prepared_command(runtime, command):
+    """Adapt legacy backends without exposing in-place argv mutation to callers."""
+    private = list(command)
+    with command_scope(runtime, private):
+        yield PreparedCommand(tuple(private), MappingProxyType(dict(runtime.host_env())),
+                              getattr(runtime, "disposable_host_cwd", None),
+                              getattr(runtime, "active_disposable_event", None))

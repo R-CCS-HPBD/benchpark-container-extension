@@ -90,6 +90,25 @@ class OCIRuntimeBackend(RuntimeBackend):
             raise ValidationError('Inspected image RepoDigests do not contain the requested pinned repository digest')
         return self._validated_image(info, base, reference)
 
+    def resolve_local_image(self, base, timeout):
+        reference = oci_reference(base)
+        info = self._object(self.cli() + ['image', 'inspect', reference], timeout, allow_absent=True)
+        if info is None:
+            raise ValidationError('OFFLINE_IMAGE_MISSING: ' + reference)
+        digests = info.get('RepoDigests') or []
+        if canonical_reference(reference) not in {canonical_reference(d) for d in digests}:
+            raise ValidationError('Local image digest mismatch')
+        return self._validated_image(info, base, reference)
+
+    def load_prepared_image(self, base, prepared, timeout):
+        if prepared.get('kind') != 'oci' or not HASH_ID.fullmatch(prepared.get('reference', '')):
+            raise ValidationError('Prepared OCI image requires a verified image ID')
+        info = self._object(self.cli() + ['image', 'inspect', prepared['reference']], timeout)
+        image = self._validated_image(info, base, prepared['identity'])
+        if image.reference != prepared['reference'] or dict(image.details) != prepared['details']:
+            raise ValidationError('Prepared OCI image changed; rerun setup in a new workspace')
+        return image
+
     def _validated_image(self, info, base, reference):
         digests = info.get('RepoDigests') or []
         image_id = info.get('Id', '')
@@ -123,6 +142,7 @@ class OCIRuntimeBackend(RuntimeBackend):
 
     def build_command(self, request):
         self.validate_request(request)
+        self.execution_binding(request)
         if self.closed:
             raise ValidationError("Cannot reuse a closed runtime backend")
         if not isinstance(request.image, ImageRef) or request.image.kind != 'oci':
@@ -131,10 +151,14 @@ class OCIRuntimeBackend(RuntimeBackend):
             raise ValidationError('Execute OCI images only by the verified image ID')
         environment = dict(request.environment)
         options = self.create_options(request, environment)
-        token = uuid.uuid4().hex
+        rootfs = self.settings.get('backend_options', {}).get('rootfs')
+        token = request.invocation_id if rootfs else uuid.uuid4().hex
+        if rootfs and (not token or not re.fullmatch(r'[0-9a-f]{32}', token)):
+            raise ValidationError('Disposable execution requires a planned invocation')
         name = 'bpce-' + token
         create = self.cli() + ['create', '--name', name, '--label', LABEL + '=' + token,
-                '--pull', 'never', '--read-only', '--no-healthcheck', '--workdir', request.workdir,
+                '--pull', 'never'] + ([] if rootfs else ['--read-only']) + [
+                '--no-healthcheck', '--workdir', request.workdir,
                 '--tmpfs', '/tmp:rw,nosuid,nodev', '--tmpfs', '/var/tmp:rw,nosuid,nodev'] + options
         for mount in request.mounts:
             create += ['--mount', 'type=bind,src=' + mount.source + ',dst=' + mount.target +
@@ -148,6 +172,10 @@ class OCIRuntimeBackend(RuntimeBackend):
         event = {'name': name, 'invocation_id': token, 'creation_command': create,
                  'command': start, 'image_id': request.image.reference, 'image_identity': request.image.identity,
                  'environment': environment, 'state': 'planned', 'cleanup': 'not-started'}
+        if rootfs:
+            from ..disposable import invocation_role
+            event['role'] = invocation_role(self, request)
+            event['rootfs'] = dict(rootfs, initial_state='fresh-empty-upper')
         self.pending[tuple(start)] = (event, request)
         self.events.append(event)
         return start
@@ -175,6 +203,24 @@ class OCIRuntimeBackend(RuntimeBackend):
         config = info.get('Config') or {}
         if config.get('Entrypoint') != [request.command[0]] or (config.get('Cmd') or []) != list(request.command[1:]):
             raise ValidationError('Created container command differs from the requested argv')
+        if 'rootfs' in event:
+            host = info.get('HostConfig') or {}
+            if (host.get('ReadonlyRootfs') is not False or host.get('IpcMode') != 'private'
+                    or host.get('PidMode') != '' or host.get('Privileged') is not False
+                    or host.get('VolumesFrom')):
+                raise ValidationError('Disposable Docker rootfs or namespace configuration differs')
+            expected_tmpfs = {'/tmp', '/var/tmp'}
+            if set(host.get('Tmpfs') or {}) != expected_tmpfs:
+                raise ValidationError('Disposable Docker tmpfs set differs')
+            for mount in info.get('Mounts', []):
+                kind = mount.get('Type')
+                if kind == 'bind' and mount.get('Propagation') == 'rprivate':
+                    continue
+                if kind == 'tmpfs' and mount.get('Destination') in expected_tmpfs:
+                    continue
+                raise ValidationError('Unexpected Docker mount or propagation')
+            from ..disposable import bind_docker_generated
+            bind_docker_generated(self, request, info)
         actual = {m.get('Destination'): m for m in info.get('Mounts', []) if m.get('Type') == 'bind'}
         if set(actual) != {m.target for m in request.mounts}:
             raise ValidationError('Created container bind mount set differs from the resolved plan')
@@ -213,31 +259,61 @@ class OCIRuntimeBackend(RuntimeBackend):
         event['container_state'] = {key: state[key] for key in ('Status', 'Running', 'ExitCode', 'OOMKilled', 'Error') if key in state}
         if info.get('Image') != event['image_id']:
             event['image_mismatch'] = True
+            if 'rootfs' in event:
+                raise ValidationError('Refusing removal after disposable image identity changed')
+        if 'rootfs' in event:
+            from ..disposable import retain_requested
+            result = event.get('process_result') or {}
+            if (retain_requested(event) and state.get('Status') == 'exited'
+                    and state.get('Running') is False and state.get('ExitCode') == result.get('exit_code')
+                    and event.get('admission', {}).get('status') == 'verified'):
+                event.update(cleanup='retained', release_basis='verified-stopped-container',
+                             retained_state={'kind': 'docker-container', 'locator': event['container_id']})
+                return
         self._run(self.cli() + ['rm', '--force', '--volumes', event['container_id']])
+        if 'rootfs' in event and self._owned(event, allow_absent=True) is not None:
+            raise ValidationError('Docker removal was not confirmed')
         event['cleanup'] = 'removed'
 
     @contextmanager
     def command_scope(self, command):
+        from ..disposable import timed_stage
         key = tuple(command)
         if key not in self.pending:
             raise ValidationError('Unknown or reused runtime invocation')
         event, request = self.pending[key]
+        if 'rootfs' in event:
+            if getattr(self, 'active_disposable_event', None) is not None:
+                raise ValidationError('Overlapping disposable Docker invocation')
+            self.pending.pop(key)
+            self.active_disposable_event = event
+        root = None
         error = None
         try:
-            event['state'] = 'creating'
-            self._persist()
-            created = self._run(event['creation_command'])
-            identifier = created.stdout.strip()
-            if not CONTAINER_ID.fullmatch(identifier):
-                raise ValidationError('create did not return a full container ID')
-            event['container_id'] = identifier
-            self._verify_created(event, request)
-            # Start the verified ID, never a name which could be reassigned.
-            command[:] = self.cli() + ['start', '--attach', event['container_id']]
-            event['command'] = list(command)
-            self._persist()
+            with timed_stage(event, "prepare"):
+                if 'rootfs' in event:
+                    from ..disposable import prepare_admission
+                    root = prepare_admission(self, request)
+                event['state'] = 'creating'
+                self._persist()
+                created = self._run(event['creation_command'])
+                identifier = created.stdout.strip()
+                if not CONTAINER_ID.fullmatch(identifier):
+                    raise ValidationError('create did not return a full container ID')
+                event['container_id'] = identifier
+                self._verify_created(event, request)
+                # Start the verified ID, never a name which could be reassigned.
+                command[:] = self.cli() + ['start', '--attach', event['container_id']]
+                event['command'] = list(command)
+                self._persist()
             yield
             event['state'] = 'process-returned'
+            if root is not None:
+                from ..disposable import finish_admission
+                with timed_stage(event, "verify_evidence"):
+                    finish_admission(self, request, event)
+                if 'process_result' not in event:
+                    raise ValidationError('Disposable invocation result was not reported')
         except BaseException as caught:
             error = caught
             event['error_type'] = type(caught).__name__
@@ -245,7 +321,11 @@ class OCIRuntimeBackend(RuntimeBackend):
             raise
         finally:
             try:
-                self._cleanup(event)
+                with timed_stage(event, "cleanup"):
+                    self._cleanup(event)
+                    if root is not None:
+                        from ..disposable import release_admission_root
+                        release_admission_root(self, request, root, retain=event.get('cleanup') == 'retained')
             except Exception as cleanup_error:
                 event['cleanup'] = 'failed'
                 event['cleanup_error'] = str(cleanup_error)
@@ -253,8 +333,20 @@ class OCIRuntimeBackend(RuntimeBackend):
                     raise
                 print('BPCE runtime cleanup failed: ' + str(cleanup_error), file=sys.stderr)
             finally:
+                if 'rootfs' in event:
+                    self.active_disposable_event = None
                 self._persist()
                 self.pending.pop(key, None)
+        # A detached CLI can exit while the benchmark is still running. Removal
+        # of that container is an owned cleanup, never a successful measurement.
+        result = event.get('process_result') or {}
+        if root is not None and result.get('state') == 'COMPLETED':
+            native = event.get('container_state') or {}
+            if (native.get('Status') != 'exited' or native.get('Running') is not False
+                    or native.get('ExitCode') != result.get('exit_code') or native.get('OOMKilled')):
+                event['state'] = 'exit-unconfirmed'
+                self._persist()
+                raise ValidationError('Docker foreground exit did not match the container state')
 
     def close(self):
         if self.closed:

@@ -129,3 +129,19 @@ def expand(value, variables):
     if pat.search(result):
         raise ValidationError("Nested/unresolved placeholder: " + result)
     return result
+
+
+def publish_validated_directory(candidate, final, failures, marker):
+    """Caller holds the object lock and has validated the sealed candidate."""
+    import uuid
+    owned = candidate.stat()
+    digest = sha256(candidate / marker)
+    try:
+        os.rename(candidate, final)
+        if (not os.path.samestat(owned, final.lstat())
+                or (final / marker).is_symlink() or sha256(final / marker) != digest):
+            raise ValidationError("Published directory or reference changed")
+    except BaseException:
+        if not candidate.exists() and final.exists() and os.path.samestat(owned, final.lstat()):
+            os.rename(final, failures / ("failed-publication-" + uuid.uuid4().hex))
+        raise

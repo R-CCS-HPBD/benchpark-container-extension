@@ -15,14 +15,53 @@ from ..util import ValidationError
 class DockerBackend(OCIRuntimeBackend):
     name = 'docker'
 
+    def argv(
+        self,
+        image,
+        scratch,
+        inputs,
+        mounts,
+        command,
+        environment=None,
+        pwd="/bpce/work",
+        *,
+        owner_script_sha256=None,
+    ):
+        """Give Docker workloads a private writable HOME on the scratch bind.
+
+        Docker containers use a read-only root filesystem, while some runtime
+        libraries ignore XDG_CACHE_HOME and write below ~/.cache.  Keep those
+        writes inside the per-attempt scratch area.  An explicitly declared
+        experiment HOME still wins.
+        """
+        scratch = Path(scratch).resolve()
+        (scratch / "home").mkdir(parents=True, exist_ok=True)
+
+        env = {k: str(v) for k, v in (environment or {}).items()}
+        env.setdefault("HOME", "/bpce/home")
+
+        return super().argv(
+            image,
+            scratch,
+            inputs,
+            mounts,
+            command,
+            env,
+            pwd,
+            owner_script_sha256=owner_script_sha256,
+        )
+
     @classmethod
     def validate_config(cls, settings):
         options = settings.get('backend_options', {})
         allowed = {'endpoint', 'config_dir', 'gpu_devices', 'group_add', 'seccomp',
-                   'ipc', 'shm_size', 'network', 'cgroup_parent', 'control_timeout_seconds'}
+                   'ipc', 'shm_size', 'network', 'cgroup_parent', 'control_timeout_seconds', 'rootfs'}
         unknown = set(options) - allowed
         if unknown:
             raise ValidationError('Unknown Docker backend_options: ' + ', '.join(sorted(unknown)))
+        if 'rootfs' in options:
+            from ..disposable import validate_rootfs
+            validate_rootfs(settings)
         endpoint = options.get('endpoint') or os.environ.get('DOCKER_HOST') or 'unix:///var/run/docker.sock'
         if (not isinstance(endpoint, str) or not endpoint.startswith('unix:///')
                 or any(c in endpoint for c in '\n\r\x00')
