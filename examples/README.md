@@ -12,7 +12,8 @@ On Linux x86-64 use Python 3.12 with venv and pip, Git and Bash. From the
 release checkout choose a new private prefix without spaces or colons.
 
 ```bash
-source ./install.sh --prefix "$HOME/benchpark-110"
+./install.sh --prefix "$HOME/benchpark-110"
+source "$HOME/benchpark-110/activate.sh"
 command -v benchpark
 mkdir "$HOME/bp-hpl-trial"
 cd "$HOME/bp-hpl-trial"

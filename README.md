@@ -16,29 +16,23 @@ On Linux x86-64 with Python 3.12, Git and Bash,
 start from this source checkout. Choose a new installation path.
 
 ```bash
-source ./install.sh --prefix "$HOME/benchpark-110"
+./install.sh --prefix "$HOME/benchpark-110"
+source "$HOME/benchpark-110/activate.sh"
 command -v benchpark
 benchpark list systems
 benchpark list benchmarks
 benchpark list experiments
 ```
 
-In Bash, sourcing the installer switches the current shell to the new prefix
-after installation succeeds. Check that `command -v benchpark` points to
-`$HOME/benchpark-110/core/bin/benchpark`. Different installations can share
-the same `(venv)` prompt.
+The installer registers the examples and [RCloud Systems](examples/rcloud/README.md)
+in a private environment. Source its `activate.sh` in each new Bash session.
+Check that `command -v benchpark` points to `$HOME/benchpark-110/core/bin/benchpark`.
+A working directory with its own `benchpark-config` still selects that configuration.
 
-For later sessions, run `source "$HOME/benchpark-110/activate.sh"`.
-For installation only, use `./install.sh --prefix "$HOME/benchpark-110"`
-with a fresh prefix. Running it as a separate process leaves your shell
-unchanged, including any previously active Benchpark.
-
-Activation uses the private Core user configuration. The installer registers
-the examples and [RCloud Systems](examples/rcloud/README.md) in the private
-virtual environment. A working directory with its own `benchpark-config`
-still selects that configuration. Use a fresh directory for the walkthrough.
-The benchmark list shows one logical `hpl`. The experiment list distinguishes
-the CUDA example `bp_examples.hpl` from the native CPU experiment.
+Under `Container Systems`, look for `local-gpu` and the `rcloud.*` queues.
+The native HPL keeps the short name `hpl`. The CUDA example appears as
+`bp_examples.hpl` under `Container Benchmarks` and as `bp_examples.hpl+[cuda]`
+under `Container Experiments`. Other benchmark names stay short when unambiguous.
 
 Start with [HPL on one NVIDIA GPU](examples/README.md) to check the installation.
 For language model inference, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)

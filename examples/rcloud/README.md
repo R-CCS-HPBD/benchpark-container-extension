@@ -14,7 +14,7 @@ contain no accounts, runtime binaries, site approvals or benchmark code.
 
 The [installer](../../install.sh) registers the queue definitions automatically.
 Source the generated `activate.sh` and run `benchpark list systems` to see
-the concrete `rcloud.*` names. The three base classes are used internally.
+the `rcloud.*` names under `Container Systems`. The three base classes are used internally.
 Existing installations require a fresh prefix to pick up this change.
 
 SITE_RUNTIME must be the absolute path to the
