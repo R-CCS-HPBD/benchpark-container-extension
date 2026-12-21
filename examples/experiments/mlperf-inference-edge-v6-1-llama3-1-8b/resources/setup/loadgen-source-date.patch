@@ -1,0 +1,7 @@
+--- a/version_generator.py
++++ b/version_generator.py
+@@ -116,2 +116,2 @@
+-        date_time_now_local = datetime.datetime.now().isoformat()
+-        date_time_now_utc = datetime.datetime.utcnow().isoformat()
++        build_time = datetime.datetime.fromtimestamp(int(os.environ['SOURCE_DATE_EPOCH']), datetime.timezone.utc)
++        date_time_now_local = date_time_now_utc = build_time.replace(tzinfo=None).isoformat()

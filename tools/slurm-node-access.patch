@@ -1,0 +1,47 @@
+diff --git a/lib/benchpark/system.py b/lib/benchpark/system.py
+index 886be62..094138e 100644
+--- a/lib/benchpark/system.py
++++ b/lib/benchpark/system.py
+@@ -59,6 +59,11 @@ class System(ExperimentSystemBase):
+         description="Set job timeout limit (in minutes). Has to be under the limit for selected 'queue'.",
+     )
+ 
++    variant(
++        "slurm_node_access", default="upstream", values=("upstream", "shared"),
++        description="Slurm node allocation policy",
++    )
++
+     variant(
+         "extra_batch_opts",
+         default="none",
+@@ -195,6 +200,8 @@ class System(ExperimentSystemBase):
+         self.timeout = job_configuration_options["timeout"] = self.spec.variants[
+             "timeout"
+         ][0]
++        if self.scheduler == "slurm" and self.spec.variants["slurm_node_access"][0] == "shared":
++            job_configuration_options["slurm_shared_node"] = 1
+         # Set bank
+         if "bank" in self.spec.variants and self.spec.variants["bank"][0] != "none":
+             self.bank = job_configuration_options["bank"] = self.spec.variants["bank"][
+diff --git a/modifiers/allocation/modifier.py b/modifiers/allocation/modifier.py
+index 1548406..e02316e 100644
+--- a/modifiers/allocation/modifier.py
++++ b/modifiers/allocation/modifier.py
+@@ -44,6 +44,7 @@ class AllocOpt(Enum):
+     POST_EXEC_CMDS = 302
+     PRE_EXEC_CMDS = 303
+     GPU_FACTOR = 304
++    SLURM_SHARED_NODE = 305
+ 
+     @staticmethod
+     def as_type(enumval, input):
+@@ -368,6 +369,9 @@ class Allocation(BasicModifier):
+ 
+         sbatch_opts.append("--exclusive")
+ 
++        if v.slurm_shared_node:
++            sbatch_opts = [opt for opt in sbatch_opts if opt != "--exclusive"]
++
+         sbatch_directives = list(f"#SBATCH {x}" for x in (sbatch_opts))
+ 
+         v.mpi_command = f"{launch_cmd} {' '.join(srun_opts)}"

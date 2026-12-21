@@ -19,21 +19,39 @@ def verify_tree_links(source):
 
 
 
-def tree_identity(root):
+def _tree_rows(root, *, hash_file=None):
     """Content identity including symlink targets; never silently follow outside links."""
     root = Path(root)
+    hash_file = sha256 if hash_file is None else hash_file
     rows = []
     for p in sorted(root.rglob("*")):
         name = str(p.relative_to(root))
         if p.is_symlink():
             rows.append({"path": name, "symlink": os.readlink(p)})
         elif p.is_file():
-            rows.append({"path": name, "sha256": sha256(p), "executable": bool(p.stat().st_mode & 0o111)})
+            rows.append({"path": name, "sha256": hash_file(p), "executable": bool(p.stat().st_mode & 0o111)})
         elif p.is_dir():
             rows.append({"path": name, "directory": True})
         else:
             raise ValidationError("Unrecordable special file in artifact: " + str(p))
+    return rows
+
+
+def _tree_identity_from_rows(rows):
     return {"files": sum("sha256" in row for row in rows), "entries": len(rows), "sha256": identity(rows)}
+
+
+def tree_identity(root):
+    return _tree_identity_from_rows(_tree_rows(root))
+
+
+def tree_identity_with_inventory(root):
+    """Retain existing content-scan evidence for per-entry comparison."""
+    rows = _tree_rows(root)
+    return _tree_identity_from_rows(rows), {
+        row["path"]: {k: v for k, v in row.items() if k != "path"}
+        for row in rows
+    }
 
 
 def content_identity(path):
@@ -81,16 +99,66 @@ def pin_external_artifacts(artifacts, variants):
         output.append(a)
     return output
 
-def materialize(artifacts, resources, attempt):
+def observe_regular_content(source):
+    """Derive identity and file evidence from one content scan."""
+    import stat
+    source = Path(source)
+    files = {}
+    fingerprints = {}
+
+    def signature(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_size,
+                st.st_mtime_ns, st.st_ctime_ns)
+
+    def observed_hash(path):
+        before = path.stat()
+        if path.is_symlink() or not stat.S_ISREG(before.st_mode):
+            raise ValidationError("Non-regular acquired input: " + str(path))
+        digest = sha256(path)
+        after = path.stat()
+        if signature(before) != signature(after) or path.is_symlink():
+            raise ValidationError("Input changed during verification: " + str(path))
+        rel = path.relative_to(source).as_posix()
+        files[rel] = {"size": before.st_size, "sha256": digest}
+        fingerprints[rel] = list(signature(before))
+        return digest
+
+    if source.is_symlink():
+        raise ValidationError("Symlink in acquired input: " + str(source))
+    if source.is_file():
+        digest = observed_hash(source)
+        return {"kind": "file", "sha256": digest}, dict(files["."], kind="file"), fingerprints
+    if source.is_dir():
+        verify_tree_links(source)
+        rows = _tree_rows(source, hash_file=observed_hash)
+        if any("symlink" in row for row in rows):
+            raise ValidationError("Symlink in acquired resource")
+        actual = dict(_tree_identity_from_rows(rows), kind="directory")
+        return actual, {"kind": "directory", "files": files}, fingerprints
+    raise ValidationError("Invalid acquired input: " + str(source))
+
+
+def materialize(artifacts, resources, attempt, shared_root=None, shared_names=(), verified_inputs=None):
     validate_targets(artifacts, concrete=True)
+    if verified_inputs is not None and (
+            not isinstance(verified_inputs, dict) or verified_inputs):
+        raise ValidationError("Verification output must be an empty mapping")
+    observations = {}
     mounts = []
     for a in artifacts:
         record = dict(a)
         if a["location"] == "attempt":
-            source = inside(attempt / "outputs", a["name"])
-            source.mkdir(parents=True)
+            shared = a['name'] in shared_names
+            if shared and shared_root is None:
+                raise ValidationError('Shared output requires an execution group')
+            source = inside(shared_root if shared else attempt / "outputs", a["name"])
+            source.mkdir(parents=True, exist_ok=shared)
+            if source.is_symlink(): raise ValidationError('Writable output must not be a symlink')
+            if shared:
+                record['sharing_scope'] = 'group'
             record["verification"] = "writable-output"
         else:
+            actual = None
             if a["location"] == "resource":
                 source = inside(resources, a["resource"], must_exist=True)
             else:
@@ -98,16 +166,27 @@ def materialize(artifacts, resources, attempt):
                 pins = a.get("pinned_inputs")
                 if pins is not None:
                     expected = pins.get(a["path"])
-                    if expected is None or expected != content_identity(source):
+                    if (verified_inputs is not None and a.get("acquire")
+                            and a.get("readonly") is True):
+                        actual, content, fingerprints = observe_regular_content(source)
+                        observations[a["target"]] = {
+                            "name": a["name"], "identity": actual,
+                            "acquisition_sha256": identity(a["acquire"]),
+                            "content": content, "fingerprints": fingerprints}
+                    else:
+                        actual = content_identity(source)
+                    if expected is None or expected != actual:
                         raise ValidationError("Fixed external input changed/not pinned at init: " + a["name"])
             if source.is_file():
-                h = sha256(source)
+                h = actual["sha256"] if actual is not None else sha256(source)
                 if a.get("sha256") and h != a["sha256"]:
                     raise ValidationError("Input checksum mismatch: " + a["name"])
                 record.update(observed_sha256=h, verification="sha256")
             elif source.is_dir():
-                verify_tree_links(source)
-                record.update(observed_tree=tree_identity(source), content_verified=True,
+                if actual is None:
+                    actual = content_identity(source)
+                observed = {k: v for k, v in actual.items() if k != "kind"}
+                record.update(observed_tree=observed, content_verified=True,
                               declared_revision_verified=False)
                 if a.get("manifest"):
                     manifest = inside(source, a["manifest"], must_exist=True)
@@ -128,4 +207,6 @@ def materialize(artifacts, resources, attempt):
             raise ValidationError("Apptainer bind cannot encode this host path: " + str(source))
         record["resolved_source"] = str(source.resolve())
         mounts.append(record)
+    if verified_inputs is not None:
+        verified_inputs.update(observations)
     return mounts

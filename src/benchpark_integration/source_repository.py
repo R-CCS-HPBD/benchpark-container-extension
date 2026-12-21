@@ -216,18 +216,36 @@ def _files(root, rel):
             yield Path(parent) / name
 
 
-def capture_source(repository, name):
+def capture_source(repository, name, *, extra_shared=(), experiment_files=None):
     root = Path(repository).resolve()
     index_before = _index_bytes(root)
     index = read_index(root)
     if name not in index["benchmarks"]:
         raise ExtensionError("Benchmark not declared in index: " + name)
     entry = index["benchmarks"][name]
+    index_entry = entry
     # Include repository descriptors so snapshot application lookup is self-contained.
-    roots = [entry["experiment"], entry["application"], "experiments/repo.yaml", "repos/ramble_applications/repo.yaml"]
+    roots = [entry["application"], "experiments/repo.yaml", "repos/ramble_applications/repo.yaml"]
+    if experiment_files is None:
+        roots.insert(0, entry["experiment"])
+    else:
+        # A selected Recipe names the actual experiment-side source closure.
+        # Do not guess dynamically opened files; authors declare them explicitly.
+        for rel in sorted(set(experiment_files) | {"experiment.py"}):
+            full = entry["experiment"] + "/" + _relative(rel).as_posix()
+            if not checked_path(root, full).is_file():
+                raise ExtensionError("Selected Experiment source must be a file: " + full)
+            roots.append(full)
     if entry.get("package"):
         roots += [entry["package"], str(PurePosixPath(entry["package"]).parent.parent / "repo.yaml")]
     roots += entry.get("shared", [])
+    # Only selected, explicitly resolved shared files; never the entire Catalog.
+    for rel in extra_shared:
+        if not _relative(rel).as_posix().startswith("shared/") or not checked_path(root, rel).is_file():
+            raise ExtensionError("Invalid selected shared source: " + rel)
+        roots.append(rel)
+    if extra_shared:
+        entry = dict(entry, shared=sorted(set(entry.get("shared", [])) | set(extra_shared)))
     for key, filename in (("experiment", "experiment.py"), ("application", "application.py"), ("package", "package.py")):
         if entry.get(key):
             checked_path(root, entry[key] + "/" + filename)
@@ -268,7 +286,7 @@ def capture_source(repository, name):
         resources.append(ResourceSpec(target=target, source=str(p), sha256=sha, executable=executable))
     # Reject changes during capture. Publication rechecks each resource again.
     git_after = git_identity(root)
-    if git_before != git_after or _index_bytes(root) != index_before or read_index(root)["benchmarks"].get(name) != entry:
+    if git_before != git_after or _index_bytes(root) != index_before or read_index(root)["benchmarks"].get(name) != index_entry:
         raise ExtensionError("Source checkout/index changed during capture; retry init")
     after_paths = {p.relative_to(root).as_posix() for rel in roots for p in _files(root, rel)}
     if after_paths != set(paths):
@@ -279,7 +297,8 @@ def capture_source(repository, name):
             raise ExtensionError("Source bytes changed during capture; retry init")
     content = {"benchmark": name, "declaration": entry,
                "files": {p: {k: m[k] for k in ("sha256", "bytes", "executable")} for p, m in files.items()}}
-    manifest = {"schema_version": 1, "scope": "declared-benchmark-source-closure",
+    manifest = {"schema_version": 1, "scope": ("declared-benchmark-source-closure" if experiment_files is None
+                                               else "selected-benchmark-source-closure"),
                 "benchmark": name, "declaration": entry, "repository": git_after,
                 "index_sha256": hashlib.sha256(index_before).hexdigest() if index_before is not None else None,
                 "content_sha256": digest(content), "files": files,
@@ -287,7 +306,7 @@ def capture_source(repository, name):
     return SourceSnapshot(manifest, tuple(resources), (PREFIX + "/repos/ramble_applications",))
 
 
-def capture_for_experiment(experiment_dir, name):
+def capture_for_experiment(experiment_dir, name, *, extra_shared=(), experiment_files=None):
     root = find_source_root(experiment_dir)
     if root is None:
         return None
@@ -298,7 +317,7 @@ def capture_for_experiment(experiment_dir, name):
         raise ExtensionError("External experiment must map to exactly one benchmark source entry")
     if matches[0] != name:
         raise ExtensionError("External experiment name/index mismatch: " + name)
-    return capture_source(root, name)
+    return capture_source(root, name, extra_shared=extra_shared, experiment_files=experiment_files)
 
 
 def compare_sources(old, new):

@@ -1,0 +1,44 @@
+schema_version: 4
+platform: linux/amd64
+accelerator: nvidia
+os_base:
+  uri: docker://docker.io/library/python@sha256:631acd64e92a5dab57dd4e3bfcb2357b5483647f4eb54bd6a1472a49254214c4
+  tools:
+    shell: /bin/bash
+    python: /usr/local/bin/python3
+components:
+  cuda: 13.0.2
+  pytorch: 2.11.0
+  vllm: 0.22.0
+image_build:
+  schema_version: 1
+  format: sif-definition-v1
+  resolve_script: shared/container/software-stacks/scripts/resolve-pinned-or-new.sh
+  scripts:
+  - shared/container/software-stacks/scripts/install-resolved-wheels.sh
+  - shared/container/software-stacks/scripts/expose-cuda-wheel-toolkit.sh
+  files:
+  - shared/container/software-stacks/locks/python312-amd64-cuda-vllm.requirements.txt
+  - shared/container/software-stacks/scripts/resolve-pinned-or-new.sh
+  - shared/container/software-stacks/locks/python312-amd64-cuda-vllm.json
+  - shared/container/software-stacks/scripts/check-cuda-wheel-toolkit.sh
+  - shared/container/software-stacks/scripts/resolve-pip-wheels.sh
+  - shared/container/software-stacks/scripts/check-resolved-wheels.sh
+  tools:
+    shell: /bin/bash
+    python: /opt/bpce-stack-python/bin/python
+  checks:
+  - - /bin/sh
+    - /bpce-build/context/shared/container/software-stacks/scripts/check-resolved-wheels.sh
+  - - /bin/sh
+    - /bpce-build/context/shared/container/software-stacks/scripts/check-cuda-wheel-toolkit.sh
+  fakeroot: true
+file_sha256:
+  shared/container/software-stacks/locks/python312-amd64-cuda-vllm.requirements.txt: 07d6da27186930b6240384ef882f17710cb85822f42a959c2b883cc115c8f025
+  shared/container/software-stacks/scripts/resolve-pip-wheels.sh: 9c8679f9437563aad6193160c2a7d64d1b22b70699c35331dcbcd56b791627b3
+  shared/container/software-stacks/scripts/install-resolved-wheels.sh: dcdac6e8afaf319ccd2a028f6199cecd6d6e019c7a270bd6e900aafae7ed4f87
+  shared/container/software-stacks/scripts/check-resolved-wheels.sh: 54c42bd190684276fd80193cbc817907fbe55df7900c5c8ac4449f19258d56a9
+  shared/container/software-stacks/scripts/expose-cuda-wheel-toolkit.sh: fad3626cf1f4462ddc7b0692fd11874dbfede72dfc2440be5f99fd7395c99da2
+  shared/container/software-stacks/scripts/check-cuda-wheel-toolkit.sh: 0148bf8ba2b1ad8194c9d9643c37bb23fcac120e8f80023b6867e207bc903cdc
+  shared/container/software-stacks/scripts/resolve-pinned-or-new.sh: 8af86798a5d160eb53e16c75c03b8ae8f8b66a9aa2ff9542aecea94bc9d43af7
+  shared/container/software-stacks/locks/python312-amd64-cuda-vllm.json: 4a62fca40fe8b0596392a8301b547a37dba2f4bf30755b8252b2d694b283767d

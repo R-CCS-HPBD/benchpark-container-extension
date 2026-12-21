@@ -1,0 +1,96 @@
+schema_version: 1
+software_stack:
+- platform: linux/amd64
+  accelerator: nvidia
+  definition: python312-amd64-cuda-vllm-r2.yaml
+  sha256: 9f7864503513ec162e88f9bca5527fa6cbf3141b24959e53692fa0fd9c687259
+- platform: linux/arm64
+  accelerator: nvidia
+  definition: python312-arm64-cuda-vllm-locked-r2.yaml
+  sha256: 747b6475247edfcb5da6c5690ce791b1732fd38209e180db11d5bdc55e4876ed
+- platform: linux/amd64
+  accelerator: amd
+  definition: ubuntu2404-amd64-rocm722-vllm0.22.0-r1.yaml
+  sha256: ddf0b8469719613642f292152cc03f24db8ba82a97ad82ff4bdbae120a2bedd8
+settings:
+  image_build:
+    schema_version: 1
+    format: sif-definition-v1
+    scripts:
+    - resources/setup/build-offline-loadgen.sh
+    files:
+    - resources/setup/loadgen-source-date.patch
+    - resources/container/recipes/offline-source.lock.txt
+    tools:
+      shell: /bin/bash
+      python: /opt/bpce-stack-python/bin/python
+    checks:
+    - - /opt/bpce-stack-python/bin/python
+      - -m
+      - pip
+      - check
+    - - /opt/bpce-stack-python/bin/python
+      - -c
+      - import mlperf_loadgen, pandas, torch, vllm
+    fakeroot: true
+    inputs:
+      pandas-2.2.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/c6/2a/4bba3f03f7d07207481fed47f5b35f556c7441acddc368ec43d6643c5777/pandas-2.2.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+        sha256: 5de54125a92bb4d1c051c0659e6fcb75256bf799a732a87184e5ea503965bce3
+      pandas-2.2.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/38/f8/d8fddee9ed0d0c0f4a2132c1dfcf0e3e53265055da8df952a53e7eaf178c/pandas-2.2.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+        sha256: fffb8ae78d8af97f849404f21411c95062db1496aeb3e56f146f0355c9989319
+      python_dateutil-2.9.0.post0-py2.py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl
+        sha256: a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427
+      six-1.17.0-py2.py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl
+        sha256: 4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274
+      pytz-2026.6-py2.py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl
+        sha256: 7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3
+      tzdata-2026.6-py2.py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl
+        sha256: 0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec
+      pybind11-2.11.1-py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/06/55/9f73c32dda93fa4f539fafa268f9504e83c489f460c380371d94296126cd/pybind11-2.11.1-py3-none-any.whl
+        sha256: 33cdd02a6453380dd71cc70357ce388ad1ee8d32bd0e38fc22b273d050aa29b3
+      wheel-0.45.1-py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/0b/2c/87f3254fd8ffd29e4c02732eee68a83a1d3c346ae39bc6822dcbcb697f2b/wheel-0.45.1-py3-none-any.whl
+        sha256: 708e7481cc80179af0e556bbf0cc00b8444c7321e2700b8d8580231d13017248
+      setuptools-80.10.2-py3-none-any.whl:
+        type: https
+        url: https://files.pythonhosted.org/packages/94/b8/f1f62a5e3c0ad2ff1d189590bfa4c46b4f3b6e49cef6f26c6ee4e575394d/setuptools-80.10.2-py3-none-any.whl
+        sha256: 95b30ddfb717250edb492926c92b5221f7ef3fbcc2b07579bcd4a27da21d0173
+      mlcommons_loadgen-6.0.17.tar.gz:
+        type: https
+        url: https://files.pythonhosted.org/packages/a5/bf/f48063c9cada7fab76044acfa7b424a9cec2a13878c64c8c4532bca4572b/mlcommons_loadgen-6.0.17.tar.gz
+        sha256: a2e85d09e3cc0c606f89bfe1fbf97537c8b5b238ae0afbd923ad9c710fcf2ca8
+  protected_packages:
+    torch: torch
+    vllm: vllm
+  smoke_imports:
+  - torch
+  - vllm
+  - mlperf_loadgen
+  - pandas
+file_sha256:
+  resources/app/offline/SUT_VLLM.py: f78b8b0a4316cabb1c52c00405da40054d3b764fdfa7603b456c3893ad2ab476
+  resources/app/offline/dataset.py: d7270dd00b24e3bd3922cb1e0bffdafbfe703ac771f5c03be15db791ca48efe4
+  resources/app/offline/main.py: bb808d2b0e5756a531156b140304e8f62b0641068f155bc3af16f8255735954d
+  resources/app/offline/measure.conf: 5f1a06b56b7ee2d2a32e5d76a4c09f61add140155ae9d2f339124c6bc62ef031
+  resources/app/offline/performance.py: af4be7aeaca36919e7f74387d599b82696ea741c3d759eb9c5350e5e31d25c74
+  resources/app/offline/user.conf: 2b713bfababaff364a811d954e83803242a6122d0e6790160eafda53d93c2ef4
+  resources/container/recipes/offline-source.lock.txt: 6119e4f07ccfda5fe65fe433a114ebfd9af3dfbc037c82e41ebd83941a38de22
+  resources/inputs/llama31-model.sha256: d44d86dc21c563245f69cb75422ab2e92b56da57d81882ec93e58db50f60df0e
+  resources/setup/build-offline-loadgen.sh: fd1a0283cca6ad98c3c19c089635152b4793e6103dcaff58dd2d801270c5123b
+  resources/setup/loadgen-source-date.patch: d2621946cd193df6be940fa449ed1207573a2cd7a27500fb70b55ac6c9a19ebe
+  resources/setup/verify-model.sh: f47492b582c0908d9d5835b4d90e3d8aac91cb7f1e72791cb62eaa9788a65273

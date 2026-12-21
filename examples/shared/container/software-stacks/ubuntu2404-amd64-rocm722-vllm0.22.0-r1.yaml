@@ -1,0 +1,60 @@
+schema_version: 4
+platform: linux/amd64
+accelerator: amd
+os_base:
+  uri: docker://docker.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
+  tools:
+    shell: /bin/bash
+version_file: shared/container/software-stacks/versions/mi350x-rocm722-vllm022.conf
+image_build:
+  schema_version: 1
+  format: sif-definition-v1
+  scripts:
+  - shared/container/software-stacks/scripts/install-rocm722-vllm022.sh
+  files:
+  - shared/container/software-stacks/scripts/check-rocm722-vllm022.sh
+  - shared/container/software-stacks/versions/mi350x-rocm722-vllm022.conf
+  - shared/container/software-stacks/versions/mi350x-rocm722-vllm022.constraints
+  - shared/container/software-stacks/versions/mi350x-rocm722-vllm022.build-requirements
+  inputs:
+    vllm-0b3ba88f165976e77ca5e6a7a3f5bba4562b80af.tar.gz:
+      url: https://codeload.github.com/vllm-project/vllm/tar.gz/0b3ba88f165976e77ca5e6a7a3f5bba4562b80af
+      sha256: a591ca058ab699d8b3f57fafd91cf32b804447cb1e98c02243e462e69c7ea33f
+      type: https
+    torch-2.11.0+rocm7.2.2.lw.git4e323059-cp312-cp312-linux_x86_64.whl:
+      url: https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.2/torch-2.11.0%2Brocm7.2.2.lw.git4e323059-cp312-cp312-linux_x86_64.whl
+      sha256: 4d4bbc213f12bc93a49bf1e4e10b83f3efd0aa40255133a2185daf839da68d98
+      type: https
+    triton-3.6.0+rocm7.2.2.git4ed88892-cp312-cp312-linux_x86_64.whl:
+      url: https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.2/triton-3.6.0%2Brocm7.2.2.git4ed88892-cp312-cp312-linux_x86_64.whl
+      sha256: 4bb4804fd151b18e37977508da7553268ee544acedd9fc614aace61de343923d
+      type: https
+    amd_aiter-0.1.13+rocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl:
+      url: https://github.com/ROCm/aiter/releases/download/v0.1.13/amd_aiter-0.1.13%2Brocm7.2.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+      sha256: ed58c1aff172b7f01554a91ead5959265b31ab316e2bdbf84b376457800e69cb
+      type: https
+    rocm-archive-key.asc:
+      url: https://repo.radeon.com/rocm/rocm.gpg.key
+      sha256: 2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b
+      type: https
+    triton-kernels-0add68262ab0a2e33b84524346cb27cbb2787356.tar.gz:
+      url: https://codeload.github.com/triton-lang/triton/tar.gz/0add68262ab0a2e33b84524346cb27cbb2787356
+      sha256: 0b70c35c0133382c2f0b6d70173e37f4faf7dda2d1cf752e0c96bac46bfecedb
+      type: https
+    torchvision-0.26.0+rocm7.2.2.git336d36e8-cp312-cp312-linux_x86_64.whl:
+      url: https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.2/torchvision-0.26.0%2Brocm7.2.2.git336d36e8-cp312-cp312-linux_x86_64.whl
+      sha256: 4bf28d8198aad0aa8858cef470c2f137213a33cfdfcf5ba72e4bdb417606ba5b
+      type: https
+  tools:
+    shell: /bin/bash
+    python: /opt/bpce-stack-python/bin/python
+  checks:
+  - - /bin/bash
+    - /bpce-build/context/shared/container/software-stacks/scripts/check-rocm722-vllm022.sh
+  fakeroot: true
+file_sha256:
+  shared/container/software-stacks/scripts/install-rocm722-vllm022.sh: c7a3341b573c074f03267fffb23d01054c8590f6e172cf59a729855e66797f12
+  shared/container/software-stacks/scripts/check-rocm722-vllm022.sh: c6a8a99719ad3de7e8ad1992b46e5e82e6647f3aa0ccd1e62d47d716274d20fd
+  shared/container/software-stacks/versions/mi350x-rocm722-vllm022.conf: 72db0029d54ac1e6669b8411887748d5441cd7e275bd746246d2bbb6c4276ff0
+  shared/container/software-stacks/versions/mi350x-rocm722-vllm022.constraints: e81897641ab6caa2ff76774cd824f79196a04ae8561d92a08520d4511516548f
+  shared/container/software-stacks/versions/mi350x-rocm722-vllm022.build-requirements: d15fba5ff059be6153e44879600c838d70d454c92663c4bf54080e799b1a4607

@@ -10,8 +10,24 @@ Benchpark experiment
 
 The extension is intentionally external to Benchpark Core. It provides container runtime selection, immutable container artifact management, run-local software additions, and Container Execution Records (CERs) without turning container execution into the default path.
 
-> This repository contains the **generic container execution infrastructure only**.  
-> Benchmark/model-specific resources such as ResNet, vLLM, datasets, model weights, and model-specific overlays are maintained separately.
+## Try a GPU example
+
+On Linux x86-64 with Python 3.12, Git and Bash,
+start from this source checkout. Choose a new installation path.
+
+```bash
+./install.sh --prefix "$HOME/benchpark-110"
+source "$HOME/benchpark-110/activate.sh"
+```
+
+Start with [HPL on one NVIDIA GPU](examples/README.md) to check the installation.
+For language model inference, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
+on one GPU with an approved model. Both use Benchpark, Ramble and CER validation.
+The System selects the runtime. HPL uses a pinned input image. Llama builds its software stack at setup.
+The installer builds a private copy of Core and never edits an existing checkout.
+
+> Optional [RCloud System definitions](examples/rcloud/README.md) are available for Slurm and SingularityCE.
+> Full benchmark suites, model weights, datasets and container images are maintained separately.
 
 ## Features
 
@@ -37,11 +53,15 @@ The extension is intentionally external to Benchpark Core. It provides container
 benchpark-container-extension/
 ├── core/
 │   └── files/                     # generic Benchpark plugin-seam payload
+├── examples/                     # GPU walkthrough and optional RCloud Systems
+├── install.sh                    # private installation in a fresh prefix
 ├── src/
 │   ├── benchpark_container/       # container execution and CER
 │   ├── benchpark_integration/     # Benchpark integration API
 │   └── benchpark_tuning/          # tuning integration
 ├── tools/
+│   ├── audit_additive_patch.py    # check Core integration changes
+│   ├── slurm-node-access.patch    # shared-node policy
 │   └── patch_core.py              # generate Benchpark integration patch
 ├── LICENSE
 ├── MANIFEST.in
@@ -183,7 +203,7 @@ The Catalog owns reusable immutable base environments:
 ## Requirements
 
 - Python 3.10 or newer
-- an existing Benchpark checkout
+- a Benchpark checkout (created by install.sh or provided for manual installation)
 - Linux for actual container execution
 - at least one supported runtime:
   - Apptainer
@@ -194,7 +214,7 @@ The Catalog owns reusable immutable base environments:
 
 The extension does not install GPU drivers, ROCm/CUDA, Docker GPU support, or site scheduler configuration.
 
-## Installation
+## Manual installation
 
 Benchpark and the extension should remain separate repositories.
 
@@ -230,7 +250,7 @@ If the target Benchpark checkout does not already contain the compatible generic
 ```bash
 python tools/patch_core.py \
   /path/to/benchpark \
-  --output /tmp/benchpark-container-extension.patch
+  --output "$PWD/benchpark-container-extension.patch"
 ```
 
 Review and verify it before applying:
@@ -238,21 +258,23 @@ Review and verify it before applying:
 ```bash
 git -C /path/to/benchpark apply \
   --stat \
-  /tmp/benchpark-container-extension.patch
+  "$PWD/benchpark-container-extension.patch"
 
 git -C /path/to/benchpark apply \
   --check \
-  /tmp/benchpark-container-extension.patch
+  "$PWD/benchpark-container-extension.patch"
 ```
 
 Apply only after review:
 
 ```bash
 git -C /path/to/benchpark apply \
-  /tmp/benchpark-container-extension.patch
+  "$PWD/benchpark-container-extension.patch"
 ```
 
-Installing the Python package does **not** modify Benchpark automatically.
+For the RCloud shared-node option, also review and apply
+`tools/slurm-node-access.patch` on the pinned Core after the integration patch.
+The Python package alone leaves Benchpark unchanged.
 
 ### 3. Install into the Benchpark Python environment
 
@@ -275,7 +297,7 @@ benchpark container --help
 benchpark cer --help
 ```
 
-## Quick start
+## Catalog walkthrough
 
 ### Create a Catalog
 

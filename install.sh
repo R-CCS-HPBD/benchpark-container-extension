@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Install from a release checkout into a new private prefix.
+set -euo pipefail
+umask 077
+[[ $# == 2 && $1 == --prefix && $2 == /* ]] || {
+    echo "Usage: ./install.sh --prefix /absolute/new/directory" >&2
+    exit 2
+}
+src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+python=${PYTHON:-python3}
+"$python" -I -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10 or newer required"'
+if [[ $2 == *[[:space:]]* || $2 == *:* ]]; then
+    echo "Choose a prefix without whitespace or colons for the tool paths" >&2
+    exit 2
+fi
+mkdir -- "$2"
+prefix=$(cd "$2" && pwd -P)
+cd "$prefix"
+mkdir tmp cache config
+export TMPDIR="$prefix/tmp" PIP_CACHE_DIR="$prefix/cache/pip" PYTHONNOUSERSITE=1
+unset PYTHONHOME PYTHONPATH
+pin=103a8dfb95ceacd4a184f4216a4e24ebde932157
+git init -q core
+git -C core remote add origin https://github.com/LLNL/benchpark.git
+git -C core fetch --depth 1 --no-tags origin "$pin"
+git -C core checkout -q --detach FETCH_HEAD
+test "$(git -C core rev-parse HEAD)" = "$pin"
+"$python" -I -m venv venv
+py="$prefix/venv/bin/python"
+# Build a copy so that the release checkout stays clean.
+mkdir package
+cp -R "$src"/{src,core,tools,LICENSE,NOTICE,README.md,MANIFEST.in,pyproject.toml} package/
+"$py" -I -m pip install -r core/requirements.txt ./package
+"$py" -I -m pip check
+"$py" -B package/tools/patch_core.py "$prefix/core" --output "$prefix/integration.patch"
+for patch in integration.patch package/tools/slurm-node-access.patch; do
+    git -C core apply --check "$prefix/$patch"
+    git -C core apply "$prefix/$patch"
+done
+cp -R "$src/examples" examples
+"$py" -I - <<'PY'
+from pathlib import Path
+import hashlib
+import yaml
+p = Path.cwd()
+# Reproduce only the reviewed local example profile. Never edit the host.
+source = Path("/etc/apptainer/apptainer.conf")
+if source.is_file() and not source.is_symlink():
+    raw = source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == "1bab9e5b82d16c26f4281e2c348239a39ae64b9385a6c6e98ff552110e1548f4":
+        profile = raw.replace(b"\nmount slave = yes\n", b"\nmount slave = no\n")
+        if hashlib.sha256(profile).hexdigest() != "0590721a12e4be63345d693691ed5371c12d95a72c8b531dde0f4e1f24bb91e3":
+            raise RuntimeError("Local CPU example configuration mismatch")
+        dest = Path("examples/systems/local-gpu/apptainer.conf")
+        with dest.open("xb") as stream:
+            stream.write(profile)
+        dest.chmod(0o400)
+        print("Installed the verified private Apptainer profile for local GPU examples.")
+repos = yaml.safe_load(Path("core/config/repos.yaml").read_text())
+for group, paths in repos["repos"].items():
+    repos["repos"][group] = ["../core/" + str(Path(x).relative_to("..")) for x in paths]
+for group, folder in [("systems","systems"), ("experiments","experiments"),
+                      ("applications","repos/ramble_applications")]:
+    repos["repos"][group].insert(0, "../examples/" + folder)
+Path("config/repos.yaml").write_text(yaml.safe_dump(repos, sort_keys=False))
+Path("config/bootstrap.yaml").write_text(yaml.safe_dump({"bootstrap":{"location":str(p/"bootstrap")}}))
+PY
+cat > activate.sh <<'ACTIVATE'
+_BP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+source "$_BP_ROOT/venv/bin/activate"
+export BP_CONFIG="$_BP_ROOT/config"
+export PYTHONPATH="$_BP_ROOT/core/lib" PYTHONNOUSERSITE=1
+export RAMBLE_ROOT="$_BP_ROOT/bootstrap/ramble" SPACK_ROOT="$_BP_ROOT/bootstrap/spack"
+export RAMBLE_PYTHON="$VIRTUAL_ENV/bin/python" SPACK_PYTHON="$VIRTUAL_ENV/bin/python"
+export PATH="$VIRTUAL_ENV/bin:$_BP_ROOT/core/bin:$RAMBLE_ROOT/bin:$SPACK_ROOT/bin:$PATH"
+export SPACK_DISABLE_LOCAL_CONFIG=1
+unset _BP_ROOT
+ACTIVATE
+source ./activate.sh
+benchpark -C "$BP_CONFIG" list experiments > installed-experiments.txt
+"$py" -I - <<'PY'
+import subprocess
+from pathlib import Path
+import yaml
+versions = yaml.safe_load(Path("core/checkout-versions.yaml").read_text())["versions"]
+for name in ("ramble", "spack", "spack-packages"):
+    actual = subprocess.check_output(["git", "-C", "bootstrap/" + name, "rev-parse", "HEAD"], text=True).strip()
+    if actual != versions[name]:
+        raise RuntimeError("Bootstrap revision mismatch for " + name)
+PY
+test -x "$RAMBLE_ROOT/bin/ramble" && test -x "$SPACK_ROOT/bin/spack" || exit 1
+printf 'Activate with source %q\n' "$prefix/activate.sh"
