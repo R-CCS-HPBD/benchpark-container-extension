@@ -189,7 +189,9 @@ def repository_list_groups(kind, collection, native_benchmarks=()):
 
 # Separate additions port: Native accounting functions need no signature changes.
 def repository_accounting(kind, source_root, **context):
-    groups, claimed = [], set()
+    # Providers can contribute to the same heading. Validate each contribution
+    # before collecting its rows in provider order.
+    groups, claimed = {}, set()
     for name, matches in sorted(entries("benchpark.repositories.v1").items()):
         if len(matches) != 1:
             raise PluginError("Conflicting repository providers: " + name)
@@ -208,10 +210,10 @@ def repository_accounting(kind, source_root, **context):
                 raise ValueError("Duplicate external accounting items")
             claimed.update(items)
             if items:
-                groups.append((label, items))
+                groups.setdefault(label, []).extend(items)
         except Exception as exc:
             raise PluginError("Repository provider %s: %s" % (name, exc)) from exc
-    return groups
+    return list(groups.items())
 
 
 def repository_binding(namespace, name):

@@ -85,7 +85,7 @@ Path("core/user-config/bootstrap.yaml").write_text(
 wheels = p / "tmp" / "locators"
 build_locator(p / "examples", "bp-examples", wheels,
               display_name="Container", features=("container",))
-build_system_locator(p / "examples/rcloud", "rcloud", wheels, display_name="RCloud",
+build_system_locator(p / "examples/rcloud", "rcloud", wheels, display_name="Container",
                      base_classes=("ce-runtime", "ce-slurm", "rcloud-runtime"))
 PY
 "$py" -I -m pip install --no-index --no-deps tmp/locators/*.whl
@@ -126,24 +126,37 @@ import yaml
 from benchpark_integration.repository_provider import installed_providers, repository_names
 
 
-def listed(kind):
+def listed(kind, title=None):
     lines = Path(f"installed-{kind}.txt").read_text().splitlines()
-    return {line.strip().split("+")[0] for line in lines if line.startswith("    ")}
+    title = title or f"Container {kind.capitalize()}:"
+    if lines.count(title) != 1:
+        raise RuntimeError(f"Expected one {title} section")
+    rows = []
+    for line in lines[lines.index(title) + 1:]:
+        if not line.startswith("    "):
+            break
+        rows.append(line.strip().split("+")[0])
+    if len(rows) != len(set(rows)):
+        raise RuntimeError(f"Duplicate entries under {title}")
+    return set(rows)
 
 
-providers = installed_providers()
-cloud = providers["rcloud"]
+def verify_section(kind, expected):
+    actual = listed(kind)
+    if actual != expected:
+        raise RuntimeError(
+            f"Installed container {kind} differ from the registered examples. "
+            f"Missing {sorted(expected - actual)}, unexpected {sorted(actual - expected)}"
+        )
+
+
+cloud = installed_providers()["rcloud"]
 queues = repository_names(cloud.paths()["systems"], "systems") - cloud.base_classes
-systems = listed("systems")
-if "local-gpu" not in systems or {s for s in systems if s.startswith("rcloud.")} != {
-    "rcloud." + name for name in queues
-}:
-    raise RuntimeError("Installed example Systems missing from benchpark list systems")
+verify_section("systems", {"local-gpu"} | {"rcloud." + name for name in queues})
 benchmarks = set(yaml.safe_load(Path("examples/benchmarks.yaml").read_text())["benchmarks"])
-if not benchmarks <= listed("benchmarks") or not {
-    "bp_examples." + name for name in benchmarks
-} <= listed("experiments"):
-    raise RuntimeError("Installed container examples missing from benchpark list")
+native = listed("benchmarks", "Benchmarks:")
+verify_section("benchmarks", {"bp_examples." + name if name in native else name for name in benchmarks})
+verify_section("experiments", {"bp_examples." + name for name in benchmarks})
 
 versions = yaml.safe_load(Path("core/checkout-versions.yaml").read_text())["versions"]
 for name in ("ramble", "spack", "spack-packages"):

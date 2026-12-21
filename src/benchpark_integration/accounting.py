@@ -38,6 +38,9 @@ def additions(provider, context):
         if kind == 'benchmarks':
             if name not in native_benchmarks:
                 result.append(name)
+            elif context.get('namespaced') and ns != 'builtin':
+                # Keep the native short name and identify the alternate experiment.
+                result.append(ns + '.' + name)
         elif kind == 'systems':
             if isinstance(provider, SystemRepositoryProvider):
                 if name in provider.base_classes:
