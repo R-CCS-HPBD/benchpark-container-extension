@@ -28,11 +28,13 @@ def _versions(value):
 def validate_frozen_stack(spec):
     """Portable validation; no source repository, YAML or network required."""
     value = spec['software_stack']
-    strict(value, ('schema_version', 'definition', 'recipe', 'versions', 'version_file', 'recipe_files', 'components'), 'frozen Software Stack',
+    strict(value, ('schema_version', 'definition', 'recipe', 'versions', 'version_file', 'recipe_files', 'components', 'prebuilt'), 'frozen Software Stack',
            ('schema_version', 'definition', 'recipe', 'recipe_files'))
     version = value['schema_version']
-    if type(version) is not int or version not in (1, 2, 3):
+    if type(version) is not int or version not in (1, 2, 3, 4):
         raise ValidationError('Unsupported frozen Software Stack schema')
+    if (version == 4) != ('prebuilt' in value):
+        raise ValidationError('Prebuilt image marker does not match frozen Stack version')
     if version != 3 and "components" in value:
         raise ValidationError("Unexpected parameterized Stack request")
     if version == 3:
@@ -50,6 +52,13 @@ def validate_frozen_stack(spec):
         if build["environment"].get("STACK_COMPONENTS") != argument or not build["checks"] or any(
                 argv[-1] != argument for argv in build["checks"]):
             raise ValidationError("Component selection differs between build and checks")
+    elif version == 4:
+        base = spec.get('base', {})
+        if ({'version_file', 'versions'} & value.keys()
+                or {'image_build', 'benchmark_image_build'} & spec.keys()
+                or not re.fullmatch(r'docker://[^\s@]+@sha256:[0-9a-f]{64}', base.get('uri', ''))
+                or value['prebuilt'] != {k: base.get(k) for k in ('uri', 'platform', 'accelerator', 'tools')}):
+            raise ValidationError('Invalid frozen prebuilt Stack or unexpected build')
     elif version == 1:
         if 'version_file' in value or 'versions' not in value:
             raise ValidationError('Legacy Stack requires versions metadata')
@@ -79,10 +88,10 @@ def validate_frozen_stack(spec):
         raise ValidationError('Invalid frozen Benchmark Recipe resource')
     base = spec.get('base', {})
     if (base.get('release') != 'stack-' + value['definition']['sha256']
-            or 'image_build' not in spec or 'image_publish' in spec
+            or (version != 4 and 'image_build' not in spec) or 'image_publish' in spec
             or base.get('accelerator') != spec.get('runtime', {}).get('gpu')
             or base.get('kind') != 'oci' or base.get('digest') != base.get('uri', '').split('@')[-1]
-            or (version != 3 and not re.fullmatch(
+            or (version not in (3, 4) and not re.fullmatch(
                 r'docker://docker\.io/library/ubuntu@sha256:[0-9a-f]{64}', base.get('uri', '')))):
         raise ValidationError('Frozen Software Stack has no matching fixed OS/build contract')
     if not isinstance(value['recipe_files'], dict):

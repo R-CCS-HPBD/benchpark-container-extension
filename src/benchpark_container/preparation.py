@@ -669,7 +669,7 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                         raise EnvironmentBuildError('Base package/import changed: ' + package, 'PROTECTED_BASE_SHADOW')
                 result['protected_validation'] = 'passed' if protected else 'not-requested'
                 result['import_validation'] = {'status': 'passed', 'modules': modules} if modules else {'status': 'not-requested'}
-            if 'software_stack' in spec:
+            if 'software_stack' in spec and 'image_build' in spec:
                 result['phase'] = 'software-stack-validation'
                 checks = spec['image_build']['checks']
                 for i, argv in enumerate(checks):

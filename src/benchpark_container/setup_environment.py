@@ -204,9 +204,11 @@ def _validate_record(record, spec):
         raise ValidationError("Prepared activation is not ready")
     if record["software_environment"].get("construction") != spec["dependency_policy"]:
         raise ValidationError("Prepared construction policy mismatch")
-    if "software_stack" in spec and record["software_environment"].get("software_stack_validation") != {
-            "status": "passed", "checks": len(spec["image_build"]["checks"])}:
-        raise ValidationError("Prepared Software Stack validation missing")
+    if "software_stack" in spec:
+        expected = ({"status": "passed", "checks": len(spec["image_build"]["checks"])}
+                    if "image_build" in spec else None)
+        if record["software_environment"].get("software_stack_validation") != expected:
+            raise ValidationError("Prepared Software Stack validation missing or unexpected")
     if (uses_stack_validation(spec) and "benchmark_image_build" in spec
             and record["software_environment"].get("benchmark_image_validation") != {
                 "status": "passed", "checks": len(spec["benchmark_image_build"]["checks"])}):
@@ -424,7 +426,7 @@ def _prepare(spec, resources):
                 from .disposable_inputs import frozen_apptainer_config
                 rt.validation_config = frozen_apptainer_config(spec, resources)
             runtime_observed = rt.observe_runtime()
-            stack_selected = "software_stack" in spec
+            stack_selected = "software_stack" in spec and "image_build" in spec
             if stack_selected:
                 image = None  # Stack lookup is independent of raw OS cache.
             elif spec["setup"]["offline"]:

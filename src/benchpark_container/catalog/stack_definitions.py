@@ -101,7 +101,8 @@ def _frozen_stack_schema(stack, selected_runtime):
 
     Source schema 4 is runtime-neutral. freeze_build checks the selected
     backend's capabilities for each stage. Keep the source hash and the two
-    existing wire formats for fixed and parameterized builds.
+    existing wire formats for fixed and parameterized builds. A pinned
+    input with no derived build has its own frozen representation.
     """
     strict(stack, ('schema_version', 'platform', 'accelerator', 'runtime', 'os_base', 'versions',
                    'version_file', 'image_build', 'file_sha256', 'components'), 'Software Stack',
@@ -114,6 +115,10 @@ def _frozen_stack_schema(stack, selected_runtime):
     if schema == 4:
         if 'runtime' in stack:
             raise ValidationError('Software Stack schema 4 does not allow runtime selection')
+        if stack['image_build'] == {'mode': 'none'}:
+            if {'version_file', 'versions', 'components'} & stack.keys() or stack['file_sha256'] != {}:
+                raise ValidationError('A prebuilt Stack cannot declare build inputs or versions')
+            return 4
         if ('version_file' in stack) == ('components' in stack) or 'versions' in stack:
             raise ValidationError('Software Stack schema 4 requires exactly one of version_file or components')
         if 'version_file' in stack and 'resolve_script' in stack['image_build']:
@@ -182,6 +187,8 @@ def resolve_recipe(request, root, system, runtime, variants):
             raise ValidationError("Parameterized Software Stack requires a package resolution script")
         selections = _select_versions(stack.get("components"), recipe.get("components", {}), variants)
         version_metadata = {"components": selections}
+    elif schema == 4:
+        version_metadata = {}
     elif schema == 1:
         if 'version_file' in stack or 'versions' not in stack:
             raise ValidationError('Legacy Stack requires versions metadata')
@@ -191,17 +198,19 @@ def resolve_recipe(request, root, system, runtime, variants):
         if 'versions' in stack or 'version_file' not in stack:
             raise ValidationError('Stack schema 2 requires one version_file, not versions metadata')
         version_metadata = {'version_file': _relative(stack['version_file'])}
-    # This route starts from official, digest-pinned pure Ubuntu, not a site SIF.
+    # Fixed Ubuntu builds retain their narrower base policy.
     os_base = stack['os_base']
     strict(os_base, ('uri', 'tools'), 'OS Base Image', ('uri', 'tools'))
-    if not isinstance(os_base['uri'], str) or (schema != 3 and not re.fullmatch(
+    if not isinstance(os_base['uri'], str) or (schema not in (3, 4) and not re.fullmatch(
             r'docker://docker\.io/library/ubuntu@sha256:[0-9a-f]{64}', os_base['uri'])):
         raise ValidationError('OS Base Image must use a fixed official Ubuntu OCI digest')
-    if schema == 3 and not re.fullmatch(r"docker://[^\s@]+@sha256:[0-9a-f]{64}", os_base["uri"]):
-        raise ValidationError("Parameterized build requires a digest-pinned OCI base")
+    if schema in (3, 4) and not re.fullmatch(r"docker://[^\s@]+@sha256:[0-9a-f]{64}", os_base["uri"]):
+        raise ValidationError("Stack requires a digest-pinned OCI base")
     container_tools(os_base['tools'])
     image = dict(os_base, managed=False, platform=stack['platform'], accelerator=stack['accelerator'])
     pin_image(image)
+    if schema == 4:
+        version_metadata['prebuilt'] = {key: image[key] for key in ('uri', 'platform', 'accelerator', 'tools')}
     files = _fixed_files(repo, stack['file_sha256'])
     if any(not f.startswith(STACK_DIR) for f in files):
         raise ValidationError('Software Stack build assets must stay in the definition Catalog')
@@ -227,10 +236,12 @@ def resolve_recipe(request, root, system, runtime, variants):
         env[VERSION_FILE_ENV] = path
         from ..image_build import _check_commands
         declaration['checks'] = [argv + [path] for argv in _check_commands(declaration.get('checks'))]
-    build, staged = freeze_build(declaration, repo, runtime, system.get('build_environment', {}))
-    if set(files) != set(build['files']) or any(
-            build['files'][name]['sha256'] != stack['file_sha256'][name] for name in files):
-        raise ValidationError('Software Stack scripts/files must exactly match their fixed hashes')
+    build, staged = None, {}
+    if schema != 4:
+        build, staged = freeze_build(declaration, repo, runtime, system.get('build_environment', {}))
+        if set(files) != set(build['files']) or any(
+                build['files'][name]['sha256'] != stack['file_sha256'][name] for name in files):
+            raise ValidationError('Software Stack scripts/files must exactly match their fixed hashes')
     settings = recipe.get('settings', {})
     strict(settings, SETTINGS, 'Benchmark Recipe settings')
     assets = _fixed_files(root, recipe['file_sha256'])
@@ -256,6 +267,8 @@ def resolve_recipe(request, root, system, runtime, variants):
                 required.add(a['source'])
     benchmark_build = None
     if 'image_build' in settings:
+        if build is None:
+            raise ValidationError('A prebuilt Stack must run its input image directly')
         benchmark_build, benchmark_files = freeze_build(settings['image_build'], root, runtime,
                                                        system.get('build_environment', {}))
         required.update(benchmark_build['files'])

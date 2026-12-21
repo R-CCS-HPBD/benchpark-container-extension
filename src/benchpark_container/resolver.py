@@ -186,7 +186,10 @@ def resolve(context):
     if image_build is not None and image.get("environment_snapshot") is not None:
         raise ValidationError("Image construction from composite Base+Overlay is not supported; select a plain Base")
     tools = benchmark_build["tools"] if benchmark_build else (image_build["tools"] if image_build else image["tools"])
-    needs = preparation_needs(dict(q, **({"software_stack": stack_metadata, "image_build": benchmark_build or image_build} if recipe_selected else {})))
+    preparation = dict(q)
+    if recipe_selected and image_build is not None:
+        preparation.update(software_stack=stack_metadata, image_build=benchmark_build or image_build)
+    needs = preparation_needs(preparation)
     if needs["python"]:
         base_tools(tools)
     if accelerator_selection is not None:
