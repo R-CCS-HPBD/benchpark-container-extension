@@ -11,7 +11,7 @@ software_stack:
 - platform: linux/amd64
   accelerator: amd
   definition: ubuntu2404-amd64-rocm722-vllm0.22.0-r1.yaml
-  sha256: e165cdd86c2b2a28fc53a78cd6761b283e1056cd8e666190c7da24e8d15906ab
+  sha256: ddf0b8469719613642f292152cc03f24db8ba82a97ad82ff4bdbae120a2bedd8
 settings:
   image_build:
     schema_version: 1

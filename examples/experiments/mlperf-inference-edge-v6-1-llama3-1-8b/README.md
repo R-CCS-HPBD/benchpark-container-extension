@@ -20,6 +20,20 @@ The first setup can take substantially longer than measurement. It builds
 the pinned stack and LoadGen and verifies the model shards. Plan for large
 downloads and sufficient space. The CPU example System cannot run this test.
 
+## Select a System
+
+The System chooses the runtime and the GPU resources requested from the
+scheduler. The experiment selects CUDA or ROCm and the recipe matches a
+stack by platform and accelerator. The CUDA and ROCm stacks use schema 4
+and leave the SIF engine to the System. The site must support the selected
+engine, device passthrough, driver libraries and build method. Set the AMD
+target architecture through the site's build environment when required.
+
+The supplied RCloud examples describe NVIDIA queues. The AMD configuration
+has been checked for recipe resolution with both SIF engines. Running on AMD
+with SingularityCE still requires site validation. Recheck site approvals
+when the recipe digest changes, even if the chosen stack is unchanged.
+
 ## RCloud example
 
 Install with [install.sh](../../../install.sh) into a fresh prefix, activate it
