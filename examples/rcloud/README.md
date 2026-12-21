@@ -12,12 +12,12 @@ contain no accounts, runtime binaries, site approvals or benchmark code.
 
 ## Select a System
 
-In a private copy of your Benchpark configuration, add the relative path to
-`examples/rcloud/systems` to the existing `repos.systems` list in `repos.yaml`.
-Resolve it relative to that configuration directory. Keep the other repositories.
-Avoid registering another copy of the same queue definitions in this configuration.
+The [installer](../../install.sh) registers the queue definitions automatically.
+Source the generated `activate.sh` and run `benchpark list systems` to see
+the concrete `rcloud.*` names. The three base classes are used internally.
+Existing installations require a fresh prefix to pick up this change.
 
-Set CONFIG to that directory. SITE_RUNTIME must be the absolute path to the
+SITE_RUNTIME must be the absolute path to the
 trusted site deployment containing ce.json, singularity_proot.py, singularity_site.py,
 backend-singularity.json, approvals.json and build-policy.json. Use the directory
 provided by the site. The file checks detect drift against the manifest and rely
@@ -27,7 +27,7 @@ on the compute nodes and CACHE to a writable cache visible there.
 From a fresh experiment directory, initialize a System for one queue.
 
 ```bash
-benchpark -C "$CONFIG" system init --dest=system rcloud.qc-a100 \
+benchpark system init --dest=system rcloud.qc-a100 \
   container_platform=linux/amd64 gpu_passthrough=nvidia \
   site_runtime="$SITE_RUNTIME" worker_python="$WORKER" \
   image_cache="$CACHE" timeout=120

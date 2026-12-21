@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 
 from .api import ExtensionError
-from .repository_provider import repository_names, repository_object_root
+from .repository_provider import SystemRepositoryProvider, repository_names, repository_object_root
 
 
 def additions(provider, context):
@@ -39,6 +39,10 @@ def additions(provider, context):
             if name not in native_benchmarks:
                 result.append(name)
         elif kind == 'systems':
+            if isinstance(provider, SystemRepositoryProvider):
+                if name in provider.base_classes:
+                    continue
+                name = ns + '.' + name
             result.extend(_system(name, context))
         elif kind == 'experiments':
             display = (ns + '.' + name) if context['namespaced'] and ns != 'builtin' else name

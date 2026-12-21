@@ -14,7 +14,7 @@ native log. The test uses 64 samples. The perf profile uses the full Edge
 QSL, the target in measure.conf and LoadGen validity requirements. This
 profile has no accuracy scorer and does not establish submission eligibility.
 
-Set CONFIG and SYSTEM to absolute paths, BACKEND to cuda or rocm, and MODE
+Set SYSTEM to an absolute path, BACKEND to cuda or rocm, and MODE
 to test or perf. Use a new directory for each run. Start with test.
 The first setup can take substantially longer than measurement. It builds
 the pinned stack and LoadGen and verifies the model shards. Plan for large
@@ -36,20 +36,17 @@ when the recipe digest changes, even if the chosen stack is unchanged.
 
 ## RCloud example
 
-Install with [install.sh](../../../install.sh) into a fresh prefix, activate it
-and [register the RCloud System directory](../../rcloud/README.md) in the
-private configuration. For the installed copy, the relative directory from
-the prefix config directory is `../examples/rcloud/systems`. Use a site
-deployment that admits the exact Edge recipe and the target stack.
+Install with [install.sh](../../../install.sh) into a fresh prefix and activate it.
+The [RCloud Systems](../../rcloud/README.md) are registered automatically.
+Use a site deployment that admits the exact Edge recipe and the target stack.
 Set SITE_RUNTIME, WORKER and CACHE as described in the RCloud guide.
 On a shared B300 node the System requests a single GPU.
 
 ```bash
-CONFIG="$BP_CONFIG"
 SYSTEM="$PWD/system"
 BACKEND=cuda
 MODE=test
-benchpark -C "$CONFIG" system init --dest="$SYSTEM" rcloud.b300 \
+benchpark system init --dest="$SYSTEM" rcloud.b300 \
   container_platform=linux/amd64 gpu_passthrough=nvidia slurm_node_access=shared \
   site_runtime="$SITE_RUNTIME" worker_python="$WORKER" image_cache="$CACHE" timeout=30
 ```
@@ -65,10 +62,10 @@ exit code before analyzing.
 ## Run and inspect
 
 ```bash
-benchpark -C "$CONFIG" experiment init --dest=llama "$SYSTEM" \
+benchpark experiment init --dest=llama "$SYSTEM" \
   bp_examples.mlperf-inference-edge-v6-1-llama3-1-8b +container "+$BACKEND" \
   scenario=Offline workload=offline provisioning=recipe exec_mode="$MODE" measurement=PerformanceOnly
-benchpark -C "$CONFIG" setup "$SYSTEM/llama" "$PWD/runs"
+benchpark setup "$SYSTEM/llama" "$PWD/runs"
 cd runs
 source setup.sh
 ws="$PWD/$(basename "$SYSTEM")/llama/workspace"
@@ -78,7 +75,7 @@ ramble --workspace-dir "$ws" on
 # After the job completes
 ramble --workspace-dir "$ws" workspace analyze -f json
 cer=$(sed -n 's/^BPCE_CER=//p' "$ws"/experiments/*/*/*/*.out)
-benchpark -C "$CONFIG" cer validate "$cer"
+benchpark cer validate "$cer"
 ```
 
 An existing authorized model may be selected in the standard external

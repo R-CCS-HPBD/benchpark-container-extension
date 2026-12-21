@@ -18,7 +18,17 @@ start from this source checkout. Choose a new installation path.
 ```bash
 ./install.sh --prefix "$HOME/benchpark-110"
 source "$HOME/benchpark-110/activate.sh"
+benchpark list systems
+benchpark list benchmarks
+benchpark list experiments
 ```
+
+Activation uses the private Core user configuration. The installer registers
+the examples and [RCloud Systems](examples/rcloud/README.md) in the private
+virtual environment. A working directory with its own `benchpark-config`
+still selects that configuration. Use a fresh directory for the walkthrough.
+The benchmark list shows one logical `hpl`. The experiment list distinguishes
+the CUDA example `bp_examples.hpl` from the native CPU experiment.
 
 Start with [HPL on one NVIDIA GPU](examples/README.md) to check the installation.
 For language model inference, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
@@ -26,7 +36,7 @@ on one GPU with an approved model. Both use Benchpark, Ramble and CER validation
 The System selects the runtime. HPL uses a pinned input image. Llama builds its software stack at setup.
 The installer builds a private copy of Core and never edits an existing checkout.
 
-> Optional [RCloud System definitions](examples/rcloud/README.md) are available for Slurm and SingularityCE.
+> RCloud execution requires a trusted site runtime and a Slurm allocation.
 > Full benchmark suites, model weights, datasets and container images are maintained separately.
 
 ## Features

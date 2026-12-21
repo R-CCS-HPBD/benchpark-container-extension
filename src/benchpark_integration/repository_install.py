@@ -20,6 +20,7 @@ import zipfile
 from .api import ExtensionError
 from .repository_provider import (
     RepositoryProvider,
+    SystemRepositoryProvider,
     PROVIDER_NAME,
     FEATURE_NAME,
     installed_providers,
@@ -57,13 +58,29 @@ def build_locator(root, name, output, snapshots=None, display_name=None, feature
         str(root), name, display_name=display_name, features=features
     )
     provider.paths()
-    dist = distribution_name(name).replace('-', '_')
-    module = 'bp_repository_' + name.replace('-', '_')
-    info = dist + '-1.0.dist-info'
     locator = {'schema_version': 1, 'kind': 'benchpark-repository-locator',
                'name': name, 'source_root': str(root), 'display_name': display_name or name,
                'features': list(features),
                'baseline': baseline(root) if snapshots is None else snapshots}
+    return _locator_wheel(name, output, locator)
+
+
+def build_system_locator(root, name, output, *, display_name, base_classes=()):
+    """Register a Systems-only checkout, with no experiment or feature ownership."""
+    root = Path(root).expanduser().resolve()
+    provider = SystemRepositoryProvider(str(root), name, display_name, base_classes)
+    provider.paths()
+    return _locator_wheel(name, output, {
+        'schema_version': 1, 'kind': 'benchpark-system-locator',
+        'name': name, 'source_root': str(root), 'display_name': display_name,
+        'base_classes': sorted(provider.base_classes),
+    })
+
+
+def _locator_wheel(name, output, locator):
+    dist = distribution_name(name).replace('-', '_')
+    module = 'bp_repository_' + name.replace('-', '_')
+    info = dist + '-1.0.dist-info'
     files = {
         module + '/__init__.py': b'',
         module + '/provider.py': (
