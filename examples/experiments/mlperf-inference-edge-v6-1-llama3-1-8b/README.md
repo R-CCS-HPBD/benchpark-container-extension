@@ -18,7 +18,7 @@ Set CONFIG and SYSTEM to absolute paths, BACKEND to cuda or rocm, and MODE
 to test or perf. Use a new directory for each run. Start with test.
 The first setup can take substantially longer than measurement. It builds
 the pinned stack and LoadGen and verifies the model shards. Plan for large
-downloads and sufficient space. The CPU example System cannot run this test.
+downloads and sufficient space.
 
 ## Select a System
 

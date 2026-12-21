@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One CPU process on Linux with a local Apptainer installation."""
+"""One GPU on Linux with a local Apptainer installation."""
 import hashlib
 from pathlib import Path
 import platform
+import re
 import sys
 
 from benchpark.directives import variant
 from benchpark.system import System
 
 
-class LocalCpu(System):
+class LocalGpu(System):
+    variant("gpu_passthrough", default="nvidia", values=("nvidia", "amd"), description="GPU family")
+    variant("rocm_target", default="none", description="AMD compute target, e.g. gfx950")
     variant("image_cache", default="auto", description="Shared local cache directory")
     variant("runtime_executable", default="apptainer", description="Apptainer executable")
     variant("apptainer_config", default="none", description="Optional approved Apptainer configuration file")
@@ -21,8 +24,9 @@ class LocalCpu(System):
         self.sys_cores_per_node = 1
         self.scheduler = "mpi"
         if platform.system() != "Linux" or platform.machine() != "x86_64":
-            raise ValueError("These CPU examples require Linux x86_64")
-        execution = {"worker_python": sys.executable, "gpu": "none"}
+            raise ValueError("Local GPU examples require Linux x86_64")
+        gpu = spec.variants["gpu_passthrough"][0]
+        execution = {"worker_python": sys.executable, "gpu": gpu}
         cache = spec.variants["image_cache"][0]
         if cache != "auto":
             execution["image_cache"] = str(Path(cache).expanduser().resolve())
@@ -46,6 +50,28 @@ class LocalCpu(System):
             "runtimes": {"apptainer": runtime},
             "execution": execution, "artifact_roots": {},
         }}
+
+        target = spec.variants["rocm_target"][0]
+        if gpu == "amd":
+            if not re.fullmatch(r"gfx[0-9a-f]{3,4}", target):
+                raise ValueError("Specify rocm_target for the AMD compute device")
+            self.extension_settings["container"]["build_environment"] = {"PYTORCH_ROCM_ARCH": target}
+        elif target != "none":
+            raise ValueError("rocm_target requires gpu_passthrough=amd")
+
+    def enforce(self, attr):
+        # Container GPU capability is selected by this concrete System spec,
+        # not by the launcher. Reuse Benchpark's standard cuda/rocm experiment
+        # requirements while validating against the container passthrough policy.
+        if attr in ('cuda', 'rocm'):
+            expected = {'cuda': 'nvidia', 'rocm': 'amd'}[attr]
+            actual = self.extension_settings['container']['execution']['gpu']
+            if actual != expected:
+                raise AttributeError(
+                    f'{self.spec.name} with gpu_passthrough={actual} does not provide "{attr}"'
+                )
+            return
+        return super().enforce(attr)
 
     def compute_software_section(self):
         return {"software": {"packages": {}}}

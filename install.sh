@@ -52,11 +52,11 @@ if source.is_file() and not source.is_symlink():
         profile = raw.replace(b"\nmount slave = yes\n", b"\nmount slave = no\n")
         if hashlib.sha256(profile).hexdigest() != "0590721a12e4be63345d693691ed5371c12d95a72c8b531dde0f4e1f24bb91e3":
             raise RuntimeError("Local CPU example configuration mismatch")
-        dest = Path("examples/systems/local-cpu/apptainer.conf")
+        dest = Path("examples/systems/local-gpu/apptainer.conf")
         with dest.open("xb") as stream:
             stream.write(profile)
         dest.chmod(0o400)
-        print("Installed the verified private Apptainer profile for local CPU examples.")
+        print("Installed the verified private Apptainer profile for local GPU examples.")
 repos = yaml.safe_load(Path("core/config/repos.yaml").read_text())
 for group, paths in repos["repos"].items():
     repos["repos"][group] = ["../core/" + str(Path(x).relative_to("..")) for x in paths]

@@ -10,7 +10,7 @@ Benchpark experiment
 
 The extension is intentionally external to Benchpark Core. It provides container runtime selection, immutable container artifact management, run-local software additions, and Container Execution Records (CERs) without turning container execution into the default path.
 
-## Try a CPU or GPU example
+## Try a GPU example
 
 On Linux x86-64 with Python 3.12, Git and Bash,
 start from this source checkout. Choose a new installation path.
@@ -20,10 +20,10 @@ start from this source checkout. Choose a new installation path.
 source "$HOME/benchpark-110/activate.sh"
 ```
 
-Start with [DGEMM on one CPU](examples/README.md) to check the installation.
-For a GPU workflow, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
+Start with [HPL on one NVIDIA GPU](examples/README.md) to check the installation.
+For language model inference, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
 on one GPU with an approved model. Both use Benchpark, Ramble and CER validation.
-The System selects the runtime. The LLM example requires a separate GPU stack.
+The System selects the runtime. HPL uses a pinned input image. Llama builds its software stack at setup.
 The installer builds a private copy of Core and never edits an existing checkout.
 
 > Optional [RCloud System definitions](examples/rcloud/README.md) are available for Slurm and SingularityCE.
@@ -53,7 +53,7 @@ The installer builds a private copy of Core and never edits an existing checkout
 benchpark-container-extension/
 ├── core/
 │   └── files/                     # generic Benchpark plugin-seam payload
-├── examples/                     # CPU walkthrough and optional RCloud Systems
+├── examples/                     # GPU walkthrough and optional RCloud Systems
 ├── install.sh                    # private installation in a fresh prefix
 ├── src/
 │   ├── benchpark_container/       # container execution and CER

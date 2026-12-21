@@ -1,0 +1,10 @@
+schema_version: 4
+platform: linux/amd64
+accelerator: nvidia
+os_base:
+  uri: docker://nvcr.io/nvidia/hpc-benchmarks@sha256:0dd17e578205c198d6a9160bc5b3bcb9bfc7c033a023084f5f889db845384412
+  tools:
+    shell: /bin/bash
+image_build:
+  mode: none
+file_sha256: {}
