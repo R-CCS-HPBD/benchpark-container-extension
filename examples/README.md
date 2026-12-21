@@ -1,8 +1,9 @@
-# Run the CPU examples
+# Run the examples
 
-Try one workload first. DGEMM measures matrix multiplication and checks the
-result. MobileNetV3-Small classifies a single photograph with ONNX Runtime.
-Neither requires a GPU, a model account or the development Apps repository.
+Choose [DGEMM](#install-once) for a quick CPU check. It measures double-precision
+matrix multiplication and checks the result. For a one-GPU language model test
+see [Llama 3.1 8B Instruct](experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md).
+The two examples have different System and stack requirements.
 
 ## Install once
 
@@ -51,19 +52,11 @@ Keep the validation checks enabled.
 
 ## Select an experiment
 
-Run one of the following commands from the trial directory.
-For DGEMM use
+Initialize DGEMM in the trial directory.
 
 ```bash
 benchpark -C "$BP_CONFIG" experiment init --dest=trial system \
   bp_examples.dgemm +container workload=cpu size=512 repeats=5
-```
-
-For MobileNet use
-
-```bash
-benchpark -C "$BP_CONFIG" experiment init --dest=trial system \
-  bp_examples.mobilenetv3-small +container workload=cpu repeats=10
 ```
 
 ## Prepare, run and inspect
@@ -82,34 +75,18 @@ benchpark -C "$BP_CONFIG" cer validate "$cer"
 ls "$(dirname "$cer")/outputs/result"
 ```
 
-To compare another parameter or run the other example, return to the trial
-directory and use fresh names in place of `trial` and `run` throughout the
-commands. Reuse the System and its cache. An unchanged Stack can reuse the
-same image. The first build and input acquisition take place during workspace
-setup. Neither benchmark downloads anything during measurement.
+Inspect `dgemm.json` for each iteration. DGEMM reports the median time and
+GFLOP/s using 2N³ operations. The correctness check compares Cx with A(Bx)
+for a deterministic random vector. Use size 32–4096 and 1–100 measured
+iterations. To change a parameter use fresh experiment and run directories.
+An unchanged Stack can reuse the image in the System cache. The first build
+takes place during workspace setup.
 
-| Example | What to look for |
-|---|---|
-| DGEMM | Median seconds for square FP64 matrix multiplication and GFLOP/s using 2N³ operations. Vary size from 32 to 4096. The check compares Cx with A(Bx) for a deterministic random vector. |
-| MobileNetV3-Small | Class 258 (Samoyed), median inference time in ms and images per second. The timer excludes loading, preprocessing and one warm-up. A single image checks the pipeline only. |
+The [local CPU System](systems/local-cpu/system.py) selects Apptainer.
+The [experiment](experiments/dgemm) fixes inputs and references the
+[CPU stack](shared/container/software-stacks/cpu-python312.yaml).
+The [Ramble application](repos/ramble_applications/dgemm) defines commands,
+completion markers and metrics. CER validation checks the record and referenced
+files. Scientific equivalence remains unassessed.
 
-Both examples use one process, one BLAS or inference thread and 1–100 measured
-iterations. Inspect `dgemm.json` or `mobilenet.json` for each iteration.
-CER validation checks the record and referenced files. It does not establish
-scientific equivalence.
-
-## How the examples fit together
-
-The [System](systems/local-cpu/system.py) selects the runtime. The two
-[experiments](experiments) describe arguments and pinned assets. Their
-recipes reference the same [CPU stack](shared/container/software-stacks/cpu-python312.yaml).
-The [Ramble applications](repos/ramble_applications) define commands, completion
-markers and metrics. The Stack fixes direct dependencies and resolves
-transitive wheels during setup. Retain the resolution evidence for comparisons.
-
-MobileNet fetches the [ONNX Community checkpoint](https://huggingface.co/onnx-community/mobilenetv3_small_100.lamb_in1k/tree/b1a19675d33130739e56503b5bfd6534a0f9e01d)
-and [PyTorch Hub sample photograph](https://github.com/pytorch/hub/blob/3b54eaafd931b0c0f3ee2df391bb4be7ba6f1ca3/images/dog.jpg).
-Their revisions and SHA-256 values are in [inputs.json](experiments/mobilenetv3-small/resources/app/inputs.json).
-These third-party assets remain at their respective sources.
-
-For a site-managed GPU workflow see [RCloud Systems](rcloud/README.md).
+See the [RCloud Systems](rcloud/README.md) for Slurm and SingularityCE.

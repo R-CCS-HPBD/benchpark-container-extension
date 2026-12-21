@@ -13,4 +13,4 @@ global-exclude *.pyo
 include tools/slurm-node-access.patch
 include tools/audit_additive_patch.py
 include install.sh
-recursive-include examples *.py *.yaml *.json *.md *.sh
+recursive-include examples *.py *.yaml *.json *.md *.sh *.sha256 *.patch *.conf *.txt *.constraints *.build-requirements

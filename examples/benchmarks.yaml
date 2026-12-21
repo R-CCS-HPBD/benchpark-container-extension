@@ -4,6 +4,6 @@ benchmarks:
   dgemm:
     experiment: experiments/dgemm
     application: repos/ramble_applications/dgemm
-  mobilenetv3-small:
-    experiment: experiments/mobilenetv3-small
-    application: repos/ramble_applications/mobilenetv3-small
+  mlperf-inference-edge-v6-1-llama3-1-8b:
+    experiment: experiments/mlperf-inference-edge-v6-1-llama3-1-8b
+    application: repos/ramble_applications/mlperf-inference-edge-v6-1-llama3-1-8b

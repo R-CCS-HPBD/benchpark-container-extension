@@ -12,3 +12,8 @@ part of the current container execution path.
 
 This is not an official LLNL, RIKEN, NVIDIA, AMD or Ramble release, nor an
 indication of upstream acceptance of the proposed APIs.
+
+The Llama 3.1 8B example includes MLCommons Inference reference code and
+adaptations for Benchpark and vLLM. Source revision and measurement scope
+are recorded in the example README. Model weights and benchmark datasets
+remain at their respective sources and require separate access.

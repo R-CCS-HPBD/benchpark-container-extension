@@ -10,9 +10,9 @@ Benchpark experiment
 
 The extension is intentionally external to Benchpark Core. It provides container runtime selection, immutable container artifact management, run-local software additions, and Container Execution Records (CERs) without turning container execution into the default path.
 
-## Try the two CPU examples
+## Try a CPU or GPU example
 
-On Linux x86-64 with Python 3.12, Git, Bash and Apptainer with fakeroot,
+On Linux x86-64 with Python 3.12, Git and Bash,
 start from this source checkout. Choose a new installation path.
 
 ```bash
@@ -20,9 +20,10 @@ start from this source checkout. Choose a new installation path.
 source "$HOME/benchpark-110/activate.sh"
 ```
 
-Follow the [CPU walkthrough](examples/README.md) for DGEMM and
-MobileNetV3-Small. Both run through Benchpark, Ramble and CER validation.
-The examples use the same CPU Software Stack. The System selects the runtime.
+Start with [DGEMM on one CPU](examples/README.md) to check the installation.
+For a GPU workflow, run [MLPerf Inference Edge v6.1 Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
+on one GPU with an approved model. Both use Benchpark, Ramble and CER validation.
+The System selects the runtime. The LLM example requires a separate GPU stack.
 The installer builds a private copy of Core and never edits an existing checkout.
 
 > Optional [RCloud System definitions](examples/rcloud/README.md) are available for Slurm and SingularityCE.
