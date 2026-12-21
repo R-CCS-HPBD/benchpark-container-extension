@@ -12,11 +12,14 @@ On Linux x86-64 use Python 3.12 with venv and pip, Git and Bash. From the
 release checkout choose a new private prefix without spaces or colons.
 
 ```bash
-./install.sh --prefix "$HOME/benchpark-110"
-source "$HOME/benchpark-110/activate.sh"
+source ./install.sh --prefix "$HOME/benchpark-110"
+command -v benchpark
 mkdir "$HOME/bp-hpl-trial"
 cd "$HOME/bp-hpl-trial"
 ```
+
+Use Bash for this walkthrough. In a new shell, run
+`source "$HOME/benchpark-110/activate.sh"` to reuse this installation.
 
 The installer checks out Benchpark at
 `103a8dfb95ceacd4a184f4216a4e24ebde932157` in the prefix and applies the

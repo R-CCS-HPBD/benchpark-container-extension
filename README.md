@@ -16,12 +16,22 @@ On Linux x86-64 with Python 3.12, Git and Bash,
 start from this source checkout. Choose a new installation path.
 
 ```bash
-./install.sh --prefix "$HOME/benchpark-110"
-source "$HOME/benchpark-110/activate.sh"
+source ./install.sh --prefix "$HOME/benchpark-110"
+command -v benchpark
 benchpark list systems
 benchpark list benchmarks
 benchpark list experiments
 ```
+
+In Bash, sourcing the installer switches the current shell to the new prefix
+after installation succeeds. Check that `command -v benchpark` points to
+`$HOME/benchpark-110/core/bin/benchpark`. Different installations can share
+the same `(venv)` prompt.
+
+For later sessions, run `source "$HOME/benchpark-110/activate.sh"`.
+For installation only, use `./install.sh --prefix "$HOME/benchpark-110"`
+with a fresh prefix. Running it as a separate process leaves your shell
+unchanged, including any previously active Benchpark.
 
 Activation uses the private Core user configuration. The installer registers
 the examples and [RCloud Systems](examples/rcloud/README.md) in the private
