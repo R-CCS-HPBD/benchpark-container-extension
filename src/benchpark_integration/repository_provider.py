@@ -372,9 +372,30 @@ class RepositoryProvider:
         return data
 
 
+class SystemRepositoryProvider(RepositoryProvider):
+    """Expose one Systems repository. Base classes resolve but are not selectable."""
+
+    def __init__(self, source_root, name, display_name, base_classes):
+        super().__init__(source_root, name, display_name=display_name)
+        self.base_classes = frozenset(base_classes)
+
+    def paths(self):
+        path = _directory(self.source_root) / 'systems'
+        names = repository_names(path, 'systems')
+        if not self.base_classes < names:
+            raise ExtensionError('Missing System base class or no concrete Systems')
+        return {'systems': str(path.resolve())}
+
+
 def from_locator(filename):
     data = json.loads(Path(filename).read_text(encoding='utf-8'))
-    if data.get('schema_version') != 1 or data.get('kind') != 'benchpark-repository-locator':
+    if data.get('schema_version') != 1:
+        raise ExtensionError('Invalid installed repository locator')
+    if data.get('kind') == 'benchpark-system-locator':
+        return SystemRepositoryProvider(
+            data['source_root'], data['name'], data['display_name'], data['base_classes']
+        )
+    if data.get('kind') != 'benchpark-repository-locator':
         raise ExtensionError('Invalid installed repository locator')
     return RepositoryProvider(
         data['source_root'],
