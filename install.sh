@@ -29,7 +29,7 @@ mkdir package
 cp -R "$src"/{src,core,tools,LICENSE,NOTICE,README.md,MANIFEST.in,pyproject.toml} package/
 "$py" -I -m pip install -r core/requirements.txt ./package
 "$py" -I -m pip check
-"$py" -I package/tools/patch_core.py "$prefix/core" --output "$prefix/integration.patch"
+"$py" -B package/tools/patch_core.py "$prefix/core" --output "$prefix/integration.patch"
 for patch in integration.patch package/tools/slurm-node-access.patch; do
     git -C core apply --check "$prefix/$patch"
     git -C core apply "$prefix/$patch"
