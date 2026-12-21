@@ -1,0 +1,14 @@
+schema_version: 1
+software_stack:
+  definition: cpu-python312.yaml
+  sha256: d3aabc1b0f3c688eb47319bbf585237bc127ce77ac45989ce4d0d04682059144
+settings:
+  requirements: []
+  setup_scripts: []
+  protected_packages:
+    numpy: numpy
+  smoke_imports:
+  - numpy
+  - threadpoolctl
+file_sha256:
+  resources/app/run.py: a44909f4199147c6fac374d7ddc35d1ec05e6f5c1b90a47518598afbece46567

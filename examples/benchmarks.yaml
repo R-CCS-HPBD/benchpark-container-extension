@@ -1,0 +1,9 @@
+schema_version: 1
+name: bp-examples
+benchmarks:
+  dgemm:
+    experiment: experiments/dgemm
+    application: repos/ramble_applications/dgemm
+  mobilenetv3-small:
+    experiment: experiments/mobilenetv3-small
+    application: repos/ramble_applications/mobilenetv3-small

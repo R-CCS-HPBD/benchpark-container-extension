@@ -1,0 +1,34 @@
+schema_version: 4
+platform: linux/amd64
+accelerator: none
+os_base:
+  uri: docker://docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+  tools:
+    shell: /bin/bash
+    python: /usr/local/bin/python3
+components:
+  numpy: 2.4.2
+  packaging: '25.0'
+  threadpoolctl: 3.6.0
+  onnxruntime: 1.24.2
+  pillow: 12.1.1
+image_build:
+  schema_version: 1
+  format: sif-definition-v1
+  resolve_script: shared/container/software-stacks/scripts/resolve-pip-wheels.sh
+  scripts:
+  - shared/container/software-stacks/scripts/install-resolved-wheels.sh
+  files:
+  - shared/container/software-stacks/scripts/resolve-pip-wheels.sh
+  - shared/container/software-stacks/scripts/check-resolved-wheels.sh
+  tools:
+    shell: /bin/bash
+    python: /opt/bpce-stack-python/bin/python
+  checks:
+  - - /bin/sh
+    - /bpce-build/context/shared/container/software-stacks/scripts/check-resolved-wheels.sh
+  fakeroot: true
+file_sha256:
+  shared/container/software-stacks/scripts/resolve-pip-wheels.sh: 9c8679f9437563aad6193160c2a7d64d1b22b70699c35331dcbcd56b791627b3
+  shared/container/software-stacks/scripts/install-resolved-wheels.sh: dcdac6e8afaf319ccd2a028f6199cecd6d6e019c7a270bd6e900aafae7ed4f87
+  shared/container/software-stacks/scripts/check-resolved-wheels.sh: 54c42bd190684276fd80193cbc817907fbe55df7900c5c8ac4449f19258d56a9
