@@ -30,7 +30,7 @@ For local Apptainer use an allocation with one visible NVIDIA GPU and a
 site supporting disposable tmpfs roots.
 
 ```bash
-benchpark -C "$BP_CONFIG" system init --dest=system bp_examples.local-gpu \
+benchpark system init --dest=system bp_examples.local-gpu \
   gpu_passthrough=nvidia image_cache="$PWD/images"
 ```
 
@@ -40,13 +40,13 @@ keep their normal configuration. An approved absolute profile can be
 selected with `apptainer_config="$PROFILE" config_sha256="$PROFILE_SHA256"`.
 Keep all mount checks enabled.
 
-For RCloud Slurm and SingularityCE, [register the RCloud Systems](rcloud/README.md)
-in the private configuration and set SITE_RUNTIME and WORKER as documented.
+For RCloud Slurm and SingularityCE, set SITE_RUNTIME and WORKER as described
+in the [RCloud guide](rcloud/README.md). The installer registers the Systems.
 Use an empty shared directory for the first image cache.
 
 ```bash
 mkdir images
-benchpark -C "$BP_CONFIG" system init --dest=system rcloud.b300 \
+benchpark system init --dest=system rcloud.b300 \
   container_platform=linux/amd64 gpu_passthrough=nvidia slurm_node_access=shared \
   site_runtime="$SITE_RUNTIME" worker_python="$WORKER" image_cache="$PWD/images" timeout=30
 ```
@@ -62,9 +62,9 @@ including conversion to SIF. There is no derived software build, preinstalled
 SIF requirement or local image override. The first download may take minutes.
 
 ```bash
-benchpark -C "$BP_CONFIG" experiment init --dest=trial system \
+benchpark experiment init --dest=trial system \
   bp_examples.hpl +container +cuda provisioning=recipe workload=smoke n=4096 nb=256 p=1 q=1
-benchpark -C "$BP_CONFIG" setup system/trial "$PWD/run"
+benchpark setup system/trial "$PWD/run"
 cd run
 source setup.sh
 ws="$PWD/system/trial/workspace"
@@ -84,7 +84,7 @@ Wait for successful completion before analysis.
 ramble --workspace-dir "$ws" workspace analyze -f json
 cat "$ws/results.latest.json"
 cer=$(sed -n 's/^BPCE_CER=//p' "$ws"/experiments/*/*/*/*.out)
-benchpark -C "$BP_CONFIG" cer validate "$cer"
+benchpark cer validate "$cer"
 ls "$(dirname "$cer")/outputs/result"
 ```
 

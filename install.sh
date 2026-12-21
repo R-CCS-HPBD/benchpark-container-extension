@@ -17,7 +17,7 @@ fi
 mkdir -- "$2"
 prefix=$(cd "$2" && pwd -P)
 cd "$prefix"
-mkdir tmp cache config
+mkdir tmp cache
 export TMPDIR="$prefix/tmp" PIP_CACHE_DIR="$prefix/cache/pip" PYTHONNOUSERSITE=1
 unset PYTHONHOME PYTHONPATH
 pin=103a8dfb95ceacd4a184f4216a4e24ebde932157
@@ -32,17 +32,23 @@ py="$prefix/venv/bin/python"
 mkdir package
 cp -R "$src"/{src,core,tools,LICENSE,NOTICE,README.md,MANIFEST.in,pyproject.toml} package/
 "$py" -I -m pip install -r core/requirements.txt ./package
-"$py" -I -m pip check
 "$py" -B package/tools/patch_core.py "$prefix/core" --output "$prefix/integration.patch"
 for patch in integration.patch package/tools/slurm-node-access.patch; do
     git -C core apply --check "$prefix/$patch"
     git -C core apply "$prefix/$patch"
 done
 cp -R "$src/examples" examples
+# Core discovers user-config before its bundled config. Keep the original
+# relative repository layout and let installed providers add their own paths.
+mkdir core/user-config
+cp core/config/repos.yaml core/user-config/repos.yaml
+ln -s core/user-config config
 "$py" -I - <<'PY'
 from pathlib import Path
 import hashlib
 import yaml
+from benchpark_integration.repository_install import build_locator, build_system_locator
+
 p = Path.cwd()
 # Reproduce only the reviewed local example profile. Never edit the host.
 source = Path("/etc/apptainer/apptainer.conf")
@@ -51,25 +57,27 @@ if source.is_file() and not source.is_symlink():
     if hashlib.sha256(raw).hexdigest() == "1bab9e5b82d16c26f4281e2c348239a39ae64b9385a6c6e98ff552110e1548f4":
         profile = raw.replace(b"\nmount slave = yes\n", b"\nmount slave = no\n")
         if hashlib.sha256(profile).hexdigest() != "0590721a12e4be63345d693691ed5371c12d95a72c8b531dde0f4e1f24bb91e3":
-            raise RuntimeError("Local CPU example configuration mismatch")
+            raise RuntimeError("Local Apptainer example configuration mismatch")
         dest = Path("examples/systems/local-gpu/apptainer.conf")
         with dest.open("xb") as stream:
             stream.write(profile)
         dest.chmod(0o400)
         print("Installed the verified private Apptainer profile for local GPU examples.")
-repos = yaml.safe_load(Path("core/config/repos.yaml").read_text())
-for group, paths in repos["repos"].items():
-    repos["repos"][group] = ["../core/" + str(Path(x).relative_to("..")) for x in paths]
-for group, folder in [("systems","systems"), ("experiments","experiments"),
-                      ("applications","repos/ramble_applications")]:
-    repos["repos"][group].insert(0, "../examples/" + folder)
-Path("config/repos.yaml").write_text(yaml.safe_dump(repos, sort_keys=False))
-Path("config/bootstrap.yaml").write_text(yaml.safe_dump({"bootstrap":{"location":str(p/"bootstrap")}}))
+Path("core/user-config/bootstrap.yaml").write_text(
+    yaml.safe_dump({"bootstrap": {"location": str(p / "bootstrap")}})
+)
+wheels = p / "tmp" / "locators"
+build_locator(p / "examples", "bp-examples", wheels,
+              display_name="Container", features=("container",))
+build_system_locator(p / "examples/rcloud", "rcloud", wheels, display_name="RCloud",
+                     base_classes=("ce-runtime", "ce-slurm", "rcloud-runtime"))
 PY
+"$py" -I -m pip install --no-index --no-deps tmp/locators/*.whl
+"$py" -I -m pip check
 cat > activate.sh <<'ACTIVATE'
 _BP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$_BP_ROOT/venv/bin/activate"
-export BP_CONFIG="$_BP_ROOT/config"
+export BP_CONFIG="$_BP_ROOT/core/user-config"
 export PYTHONPATH="$_BP_ROOT/core/lib" PYTHONNOUSERSITE=1
 export RAMBLE_ROOT="$_BP_ROOT/bootstrap/ramble" SPACK_ROOT="$_BP_ROOT/bootstrap/spack"
 export RAMBLE_PYTHON="$VIRTUAL_ENV/bin/python" SPACK_PYTHON="$VIRTUAL_ENV/bin/python"
@@ -78,11 +86,36 @@ export SPACK_DISABLE_LOCAL_CONFIG=1
 unset _BP_ROOT
 ACTIVATE
 source ./activate.sh
-benchpark -C "$BP_CONFIG" list experiments > installed-experiments.txt
+# Exercise the same unqualified CLI users get after activation.
+for kind in systems benchmarks experiments; do
+    benchpark list "$kind" > "installed-$kind.txt"
+done
 "$py" -I - <<'PY'
 import subprocess
 from pathlib import Path
 import yaml
+from benchpark_integration.repository_provider import installed_providers, repository_names
+
+
+def listed(kind):
+    lines = Path(f"installed-{kind}.txt").read_text().splitlines()
+    return {line.strip().split("+")[0] for line in lines if line.startswith("    ")}
+
+
+providers = installed_providers()
+cloud = providers["rcloud"]
+queues = repository_names(cloud.paths()["systems"], "systems") - cloud.base_classes
+systems = listed("systems")
+if "local-gpu" not in systems or {s for s in systems if s.startswith("rcloud.")} != {
+    "rcloud." + name for name in queues
+}:
+    raise RuntimeError("Installed example Systems missing from benchpark list systems")
+benchmarks = set(yaml.safe_load(Path("examples/benchmarks.yaml").read_text())["benchmarks"])
+if not benchmarks <= listed("benchmarks") or not {
+    "bp_examples." + name for name in benchmarks
+} <= listed("experiments"):
+    raise RuntimeError("Installed container examples missing from benchpark list")
+
 versions = yaml.safe_load(Path("core/checkout-versions.yaml").read_text())["versions"]
 for name in ("ramble", "spack", "spack-packages"):
     actual = subprocess.check_output(["git", "-C", "bootstrap/" + name, "rev-parse", "HEAD"], text=True).strip()
