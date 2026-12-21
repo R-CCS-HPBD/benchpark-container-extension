@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Install from a release checkout into a new private prefix.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "Please run or source install.sh in Bash." >&2
+    return 2 2>/dev/null || exit 2
+fi
+
+# Keep installation (including its exit paths, cwd, umask and shell options)
+# in a child Bash. Only a successful sourced install activates the caller.
+if (return 0 2>/dev/null); then
+    BP_INSTALL_ACTIVATE=1 "$BASH" "${BASH_SOURCE[0]}" "$@" || return $?
+    source "$2/activate.sh" || return $?
+    printf 'Active Benchpark: %s\n' "$(command -v benchpark)"
+    return 0
+fi
+
 set -euo pipefail
 umask 077
 [[ $# == 2 && $1 == --prefix && $2 == /* ]] || {
     echo "Usage: ./install.sh --prefix /absolute/new/directory" >&2
     exit 2
 }
+unset CDPATH
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 python=${PYTHON:-python3}
 "$python" -I -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10 or newer required"'
@@ -14,6 +29,7 @@ if [[ $2 == *[[:space:]]* || $2 == *:* ]]; then
     echo "Choose a prefix without whitespace or colons for the tool paths" >&2
     exit 2
 fi
+previous=$(type -P benchpark || true)
 mkdir -- "$2"
 prefix=$(cd "$2" && pwd -P)
 cd "$prefix"
@@ -75,14 +91,27 @@ PY
 "$py" -I -m pip install --no-index --no-deps tmp/locators/*.whl
 "$py" -I -m pip check
 cat > activate.sh <<'ACTIVATE'
-_BP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-source "$_BP_ROOT/venv/bin/activate"
+# A shell alias or function takes precedence over PATH. Leave it untouched.
+case "$(type -t benchpark || true)" in
+    alias|function)
+        echo "A shell alias or function shadows benchpark. Check 'type -a benchpark' before activating." >&2
+        return 1
+        ;;
+esac
+_BP_ROOT="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)" || return 1
+source "$_BP_ROOT/venv/bin/activate" || return 1
 export BP_CONFIG="$_BP_ROOT/core/user-config"
 export PYTHONPATH="$_BP_ROOT/core/lib" PYTHONNOUSERSITE=1
 export RAMBLE_ROOT="$_BP_ROOT/bootstrap/ramble" SPACK_ROOT="$_BP_ROOT/bootstrap/spack"
 export RAMBLE_PYTHON="$VIRTUAL_ENV/bin/python" SPACK_PYTHON="$VIRTUAL_ENV/bin/python"
 export PATH="$VIRTUAL_ENV/bin:$_BP_ROOT/core/bin:$RAMBLE_ROOT/bin:$SPACK_ROOT/bin:$PATH"
 export SPACK_DISABLE_LOCAL_CONFIG=1
+hash -r 2>/dev/null || true
+if [[ $VIRTUAL_ENV != "$_BP_ROOT/venv" || $(command -v benchpark) != "$_BP_ROOT/core/bin/benchpark" ]]; then
+    echo "Benchpark activation failed for $_BP_ROOT. Check 'type -a benchpark'." >&2
+    unset _BP_ROOT
+    return 1
+fi
 unset _BP_ROOT
 ACTIVATE
 source ./activate.sh
@@ -123,4 +152,10 @@ for name in ("ramble", "spack", "spack-packages"):
         raise RuntimeError("Bootstrap revision mismatch for " + name)
 PY
 test -x "$RAMBLE_ROOT/bin/ramble" && test -x "$SPACK_ROOT/bin/spack" || exit 1
-printf 'Activate with source %q\n' "$prefix/activate.sh"
+if [[ ${BP_INSTALL_ACTIVATE:-0} != 1 ]]; then
+    printf 'Installed Benchpark in %s. Your current shell is unchanged.\n' "$prefix"
+    if [[ -n $previous ]]; then
+        printf 'The previous benchpark on PATH was %s.\n' "$previous"
+    fi
+    printf 'Run in your current shell:\n  source %q\n  command -v benchpark\n' "$prefix/activate.sh"
+fi
