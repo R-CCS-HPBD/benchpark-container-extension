@@ -10,7 +10,7 @@ Benchpark experiment
 
 The extension is intentionally external to Benchpark Core. It provides container runtime selection, immutable container artifact management, run-local software additions, and Container Execution Records (CERs) without turning container execution into the default path.
 
-> This repository contains the **generic container execution infrastructure only**.  
+> Optional [RCloud System definitions](examples/rcloud/README.md) are available for Slurm and SingularityCE.
 > Benchmark/model-specific resources such as ResNet, vLLM, datasets, model weights, and model-specific overlays are maintained separately.
 
 ## Features
@@ -37,6 +37,7 @@ The extension is intentionally external to Benchpark Core. It provides container
 benchpark-container-extension/
 ├── core/
 │   └── files/                     # generic Benchpark plugin-seam payload
+├── examples/rcloud/              # optional site System definitions
 ├── src/
 │   ├── benchpark_container/       # container execution and CER
 │   ├── benchpark_integration/     # Benchpark integration API
