@@ -29,12 +29,16 @@ class LocalCpu(System):
         rootfs = {"mode": "disposable", "driver": "tmpfs"}
         config = spec.variants["apptainer_config"][0]
         expected = spec.variants["config_sha256"][0]
+        local = self.resource_location / "apptainer.conf"
+        if config == expected == "none" and local.exists():
+            config = str(local.absolute())
+            expected = "0590721a12e4be63345d693691ed5371c12d95a72c8b531dde0f4e1f24bb91e3"
         if config != "none" or expected != "none":
             path = Path(config)
             if (not path.is_absolute() or path.is_symlink() or not path.is_file()
                     or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
                 raise ValueError("Provide the approved absolute apptainer_config and matching config_sha256")
-            rootfs["apptainer_config"] = {"path": str(path), "sha256": expected}
+            rootfs["apptainer_config"] = {"path": str(path.resolve(strict=True)), "sha256": expected}
         runtime = {"executable": spec.variants["runtime_executable"][0],
                    "backend_options": {"rootfs": rootfs}}
         self.extension_settings = {"container": {

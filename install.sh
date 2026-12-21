@@ -10,6 +10,10 @@ umask 077
 src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 python=${PYTHON:-python3}
 "$python" -I -c 'import sys; assert sys.version_info >= (3,10), "Python 3.10 or newer required"'
+if [[ $2 == *[[:space:]]* || $2 == *:* ]]; then
+    echo "Choose a prefix without whitespace or colons for the tool paths" >&2
+    exit 2
+fi
 mkdir -- "$2"
 prefix=$(cd "$2" && pwd -P)
 cd "$prefix"
@@ -37,8 +41,22 @@ done
 cp -R "$src/examples" examples
 "$py" -I - <<'PY'
 from pathlib import Path
+import hashlib
 import yaml
 p = Path.cwd()
+# Reproduce only the reviewed local example profile. Never edit the host.
+source = Path("/etc/apptainer/apptainer.conf")
+if source.is_file() and not source.is_symlink():
+    raw = source.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == "1bab9e5b82d16c26f4281e2c348239a39ae64b9385a6c6e98ff552110e1548f4":
+        profile = raw.replace(b"\nmount slave = yes\n", b"\nmount slave = no\n")
+        if hashlib.sha256(profile).hexdigest() != "0590721a12e4be63345d693691ed5371c12d95a72c8b531dde0f4e1f24bb91e3":
+            raise RuntimeError("Local CPU example configuration mismatch")
+        dest = Path("examples/systems/local-cpu/apptainer.conf")
+        with dest.open("xb") as stream:
+            stream.write(profile)
+        dest.chmod(0o400)
+        print("Installed the verified private Apptainer profile for local CPU examples.")
 repos = yaml.safe_load(Path("core/config/repos.yaml").read_text())
 for group, paths in repos["repos"].items():
     repos["repos"][group] = ["../core/" + str(Path(x).relative_to("..")) for x in paths]
@@ -61,5 +79,15 @@ unset _BP_ROOT
 ACTIVATE
 source ./activate.sh
 benchpark -C "$BP_CONFIG" list experiments > installed-experiments.txt
+"$py" -I - <<'PY'
+import subprocess
+from pathlib import Path
+import yaml
+versions = yaml.safe_load(Path("core/checkout-versions.yaml").read_text())["versions"]
+for name in ("ramble", "spack", "spack-packages"):
+    actual = subprocess.check_output(["git", "-C", "bootstrap/" + name, "rev-parse", "HEAD"], text=True).strip()
+    if actual != versions[name]:
+        raise RuntimeError("Bootstrap revision mismatch for " + name)
+PY
 test -x "$RAMBLE_ROOT/bin/ramble" && test -x "$SPACK_ROOT/bin/spack" || exit 1
 printf 'Activate with source %q\n' "$prefix/activate.sh"
