@@ -23,7 +23,10 @@ class RambleLauncher:
             value=env.get(name)
             if not isinstance(value,str) or not re.fullmatch(r'[0-9]+',value):
                 raise ValidationError('Missing/invalid task binding: '+name)
-            fields[field]=int(value)
+            try:
+                fields[field] = int(value)
+            except ValueError as exc:
+                raise ValidationError('Missing/invalid task binding: '+name) from exc
         if fields['size'] != plan['tasks'] or fields['rank'] >= fields['size'] or fields['local_rank'] >= fields['size']:
             raise ValidationError('Launcher task binding does not match expected task world')
         return fields
@@ -55,7 +58,7 @@ class ContainerLocal:
         return {'rank':0,'size':1,'local_rank':0}
 
 def session_provider(plan, descriptors=()):
-    validate_descriptors(list(descriptors))
+    descriptors = validate_descriptors(list(descriptors))
     selected=[d for d in descriptors if d['kind']=='session' and d['name']==plan['provider']]
     if plan['provider']==RambleLauncher.name:
         if selected:raise ValidationError('Session provider shadows a built-in')
@@ -66,6 +69,8 @@ def session_provider(plan, descriptors=()):
         return ContainerLocal
     if len(selected)!=1:raise ValidationError('Unknown session provider: '+plan['provider'])
     cls=load_provider(selected[0])
-    if getattr(cls,'api_version',None)!=1 or getattr(cls,'name',None)!=plan['provider'] or not all(callable(getattr(cls,k,None)) for k in ('command','binding')):
+    if (type(getattr(cls, 'api_version', None)) is not int or cls.api_version != 1
+            or getattr(cls, 'name', None) != plan['provider']
+            or not all(callable(getattr(cls, k, None)) for k in ('command', 'binding'))):
         raise ValidationError('Incompatible session provider contract')
     return cls

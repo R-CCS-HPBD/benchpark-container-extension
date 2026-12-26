@@ -9,7 +9,7 @@ small to estimate peak throughput. For inference see
 ## Install once
 
 On Linux x86-64 use Python 3.12 with venv and pip, Git and Bash. From the
-release checkout choose a new private prefix without spaces or colons.
+repository root choose a new private prefix without spaces or colons.
 
 ```bash
 ./install.sh --prefix "$HOME/benchpark-110"
@@ -44,18 +44,23 @@ keep their normal configuration. An approved absolute profile can be
 selected with `apptainer_config="$PROFILE" config_sha256="$PROFILE_SHA256"`.
 Keep all mount checks enabled.
 
-For RCloud Slurm and SingularityCE, set SITE_RUNTIME and WORKER as described
-in the [RCloud guide](rcloud/README.md). The installer registers the Systems.
+The installer registers the [RCloud Systems](rcloud/README.md) and prepares
+the SingularityCE profile in the same prefix.
 Use an empty shared directory for the first image cache.
 
 ```bash
 mkdir images
 benchpark system init --dest=system rcloud.b300 \
-  container_platform=linux/amd64 gpu_passthrough=nvidia slurm_node_access=shared \
-  site_runtime="$SITE_RUNTIME" worker_python="$WORKER" image_cache="$PWD/images" timeout=30
+  slurm_node_access=shared image_cache="$PWD/images" timeout=30
 ```
 
+RCloud accepts a whole number of minutes from 1 through 1440 for `timeout`.
+Check the generated `#SBATCH --time` before submitting a run.
+
 ## Run HPL
+
+The example runs one rank. Choose positive `n` and `nb` with `p=1 q=1`.
+Invalid dimensions and multi-rank grids fail during experiment initialization.
 
 The [recipe](experiments/hpl/resources/container/recipes/smoke.yaml) pins
 the wrapper and the [Stack](shared/container/software-stacks/amd64-nvidia-hpc-benchmarks-26.11.yaml).
@@ -82,7 +87,10 @@ by site policy. Wait for setup to succeed, then submit the generated job.
 ramble --workspace-dir "$ws" on
 ```
 
-Wait for successful completion before analysis.
+Wait for successful completion before analysis. In `results.latest.json`,
+both examples report `n_nodes`, `n_ranks`, `n_accelerators` and
+`accelerators_per_node` as 1. The experiment declares the GPU count in
+these results. Check actual placement against the allocation and CER.
 
 ```bash
 ramble --workspace-dir "$ws" workspace analyze -f json
@@ -97,3 +105,26 @@ one MPI rank within the image. Check hpl.log, HPL.dat, BPCE_HPL_RESIDUAL=PASSED,
 hpl_gflops, hpl_time, hpl_n and hpl_nb. CER validation checks recorded files.
 Scientific equivalence is unassessed. For AMD use a compatible ROCm inference
 Stack and System, specifying the hardware ISA with rocm_target on local-gpu.
+
+## Interpreting sample results
+
+Check each experiment's status in Ramble's JSON results. The analyzer can exit
+successfully even when individual experiments fail. Both samples require one
+complete set of measurements followed by the expected completion marker.
+Wait for the job to finish. Each of these two examples runs one command.
+In its `exit_codes.out`, check for one `Exit code for hpl: 0` or
+`Exit code for offline: 0`, followed by `Final exit code: 0` after analysis.
+Analyzing a still-empty exit log can leave a stale zero in that file.
+Preserve ambiguous logs and keep the affected attempt out of reported results.
+
+- HPL checks N, NB and the 1 × 1 grid, nonnegative seconds, positive GFLOP/s
+  and a passing residual check. A very short solve can display 0.00 seconds.
+  The wrapper accepts one result row and one pass summary. Malformed rows,
+  mismatched dimensions and nonzero failure or skip counts invalidate it.
+- Llama Offline requires positive rates in samples/s and tokens/s. The test
+  completes 64 samples. The performance workload completes at least 5,000
+  samples and may include padded permutations.
+
+Keep separate logs for separate attempts. Missing or duplicate measurements,
+malformed numbers and conflicting completion markers invalidate the result.
+Check the native output and the corresponding CER before reporting a measurement.

@@ -10,9 +10,7 @@ from pathlib import Path
 import platform
 import re
 
-from .base import CollectorContext, CollectorResult, CommandRunner, json_maybe, record_command
-
-_VISIBLE = ('CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES')
+from .base import CollectorContext, CollectorResult, CommandRunner, json_maybe, record_command, visibility
 
 
 def _meminfo():
@@ -49,16 +47,52 @@ def _generic_amd_devices(value):
 
 
 def _rocminfo_devices(text):
-    devices=[]; cur={}
+    """An agent can be a CPU. Require an affirmative GPU identifier."""
+    devices = []
+    current = {}
+
+    def finish():
+        kind = current.get("device_type", "").upper()
+        if kind and kind != "GPU":
+            return
+        if (kind == "GPU" or current.get("uuid", "").upper().startswith("GPU-")
+                or current.get("name", "").lower().startswith("gfx")):
+            devices.append(current)
+
     for line in text.splitlines():
-        m=re.match(r'\s*(Name|Uuid|Marketing Name|Vendor Name):\s*(.+?)\s*$', line)
-        if not m: continue
-        k=m.group(1).lower().replace(' ','_'); v=m.group(2).strip()
-        if k=='name' and cur and ('uuid' in cur or 'marketing_name' in cur):
-            devices.append(cur); cur={}
-        cur[k]=v
-    if cur and ('uuid' in cur or 'marketing_name' in cur): devices.append(cur)
+        match = re.match(r'\s*(Name|Uuid|Marketing Name|Vendor Name|Device Type):\s*(.+?)\s*$', line)
+        if not match:
+            continue
+        key = match.group(1).lower().replace(' ', '_')
+        if key == "name" and current:
+            finish()
+            current = {}
+        current[key] = match.group(2).strip()
+    finish()
     return devices
+
+
+def _nvidia_rows(response, fields, label, result):
+    rows, indices, uuids = [], set(), set()
+    if not response.ok:
+        return rows
+    try:
+        for row in csv.reader(io.StringIO(response.stdout), skipinitialspace=True, strict=True):
+            if not row:
+                continue
+            values = [v.strip() for v in row]
+            item = dict(zip((k.replace(".", "_") for k in fields), values))
+            if (len(values) != len(fields) or not all(values) or item["index"] in indices
+                    or ("uuid" in item and item["uuid"] in uuids)):
+                result.add_error("Invalid or duplicate nvidia-smi " + label + " row")
+                continue
+            indices.add(item["index"])
+            if "uuid" in item:
+                uuids.add(item["uuid"])
+            rows.append(item)
+    except csv.Error:
+        result.add_error("Invalid nvidia-smi " + label + " CSV")
+    return rows
 
 
 def _collect_nvidia(ctx, runner):
@@ -68,20 +102,12 @@ def _collect_nvidia(ctx, runner):
     query=('index','uuid','pci.bus_id','name','driver_version','memory.total')
     cp=record_command(ctx,r,runner,'hardware/nvidia/identity',
         ['nvidia-smi','--query-gpu='+','.join(query),'--format=csv,noheader,nounits'])
-    devices=[]
-    if cp.ok:
-        for row in csv.reader(io.StringIO(cp.stdout), skipinitialspace=True):
-            if row:
-                devices.append({k.replace('.','_'):v.strip() for k,v in zip(query,row)})
+    devices = _nvidia_rows(cp, query, 'identity', r)
     # State/config query is separate so an unsupported field cannot hide identity.
     state=('index','pstate','power.limit','clocks.current.graphics','clocks.current.memory')
     state_cp=record_command(ctx,r,runner,'hardware/nvidia/state',
         ['nvidia-smi','--query-gpu='+','.join(state),'--format=csv,noheader,nounits'])
-    state_devices=[]
-    if state_cp.ok:
-        for row in csv.reader(io.StringIO(state_cp.stdout), skipinitialspace=True):
-            if not row: continue
-            state_devices.append({k.replace('.','_'):v.strip() for k,v in zip(state,row)})
+    state_devices = _nvidia_rows(state_cp, state, 'state', r)
     record_command(ctx,r,runner,'hardware/nvidia/list',['nvidia-smi','-L'])
     r.observed={'accelerator':{
         'vendor':'nvidia','collector':'nvidia-smi','devices':devices,
@@ -101,21 +127,32 @@ def _collect_amd(ctx, runner):
     if not has_smi and not has_rocminfo:
         r.status='unavailable'; return r
     devices=[]; version=None
+    source = 'amd-smi' if has_smi else 'rocminfo'
     if has_smi:
         version_cp=record_command(ctx,r,runner,'hardware/amd/version',['amd-smi','version','--json'])
         version=json_maybe(version_cp.stdout) if version_cp.ok else None
+        if version_cp.ok and version is None:
+            r.add_error("Invalid amd-smi version JSON")
         list_cp=record_command(ctx,r,runner,'hardware/amd/list',['amd-smi','list','--json'])
         if list_cp.ok:
             parsed=json_maybe(list_cp.stdout)
-            if parsed is not None: devices.extend(_generic_amd_devices(parsed))
+            if isinstance(parsed, (list, dict)):
+                devices.extend(_generic_amd_devices(parsed))
+                if parsed and not devices:
+                    r.add_error("Unrecognized amd-smi list format")
+            else:
+                r.add_error("Invalid amd-smi list JSON")
         # Full static/configuration and metric evidence. These are deliberately
         # retained as evidence rather than hard-coding one AMD SMI JSON schema.
         record_command(ctx,r,runner,'hardware/amd/static',['amd-smi','static','--json'])
         record_command(ctx,r,runner,'hardware/amd/metric',['amd-smi','metric','--json'])
     if has_rocminfo and not devices:
         cp=record_command(ctx,r,runner,'hardware/amd/rocminfo',['rocminfo'],timeout=30.0)
-        if cp.ok: devices=_rocminfo_devices(cp.stdout)
-    accelerator={'vendor':'amd','collector':'amd-smi' if has_smi else 'rocminfo',
+        if cp.ok:
+            devices = _rocminfo_devices(cp.stdout)
+            if devices:
+                source = "rocminfo"
+    accelerator={'vendor':'amd','collector':source,
                  'version':version,'devices':devices}
     if has_smi:
         accelerator['static_configuration_evidence']=['cer-evidence/hardware/amd/static.stdout.log']
@@ -134,12 +171,15 @@ def collect_hardware(ctx, runner=None):
     hardware={'schema_version':1,
               'host':{'hostname':u.node,'os':u.system,'kernel':u.release,'machine':u.machine,
                       'cpu_count_logical':os.cpu_count(),'memory':_meminfo()},
-              'device_visibility':{k:ctx.env[k] for k in _VISIBLE if k in ctx.env},
+              'device_visibility':visibility(ctx.env),
               'accelerators':[]}
     if runner.which('lscpu'):
         cp=record_command(ctx,r,runner,'hardware/host/lscpu',['lscpu','-J'])
         parsed=json_maybe(cp.stdout) if cp.ok else None
-        if parsed is not None: hardware['host']['lscpu']=parsed
+        if isinstance(parsed, dict):
+            hardware['host']['lscpu'] = parsed
+        elif cp.ok:
+            r.add_error("Invalid lscpu JSON")
     if runner.which('numactl'):
         record_command(ctx,r,runner,'hardware/host/numactl-H',['numactl','-H'])
     for fn in (_collect_nvidia,_collect_amd):

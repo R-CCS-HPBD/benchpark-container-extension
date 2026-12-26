@@ -33,6 +33,7 @@ Functions:
 from __future__ import annotations
 
 import enum
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -55,8 +56,6 @@ class CerStatus(enum.Enum):
     FINALIZED = "finalized"
     FROZEN = "frozen"
 
-    # Ordering table used by advance_status()
-    _order = None  # populated after class definition
 
 
 _CER_STATUS_ORDER = [
@@ -321,6 +320,8 @@ class ContainerExecutionRecord:
     @classmethod
     def from_dict(cls, data: dict) -> "ContainerExecutionRecord":
         """Reconstruct from a plain dict (inverse of to_dict())."""
+        if not isinstance(data, dict) or data.get("schema_version", "1.0") != "1.0":
+            raise ValueError("Unknown legacy CER schema")
         d = dict(data)
 
         # Enum fields
@@ -350,9 +351,50 @@ class ContainerExecutionRecord:
     @classmethod
     def from_yaml(cls, text: str) -> "ContainerExecutionRecord":
         """Reconstruct from YAML string (inverse of to_yaml())."""
-        import yaml
+        return read_legacy_yaml(text, cls)[1]
 
-        return cls.from_dict(yaml.safe_load(text))
+
+def read_legacy_yaml(text, cls=ContainerExecutionRecord):
+    """Validate the persisted v1 document without adding absent default fields."""
+    from ..util import ValidationError, json_bytes
+    from ..yaml_loader import load_yaml_string
+
+    try:
+        data = load_yaml_string(text)
+        if not isinstance(data, dict) or not {"schema_version", "status"} <= data.keys():
+            raise ValueError("Missing document header")
+        # PyYAML also accepts dates, sets and nonfinite floats outside the
+        # JSON-compatible domain emitted by to_dict().
+        json_bytes(data)
+        record = cls.from_dict(data)
+        # Check the declared text fields, including nested identity and version
+        # strings. A dataclass constructor accepts lists and booleans here.
+        from typing import get_type_hints
+        for section in (record, record.image, record.script, record.dataset,
+                        record.host, record.runtime, record.result):
+            if section is None:
+                continue
+            for name, hint in get_type_hints(type(section)).items():
+                value = getattr(section, name)
+                if hint == str or (hint == Optional[str] and value is not None):
+                    if not isinstance(value, str):
+                        raise ValueError("Invalid text field " + name)
+        result, runtime = record.result, record.runtime
+        if result.exit_code is not None and type(result.exit_code) is not int:
+            raise ValueError("Invalid process exit code")
+        if result.wall_time_sec is not None and type(result.wall_time_sec) not in (int, float):
+            raise ValueError("Invalid wall time")
+        if (type(runtime.gpu_passthrough) is not bool
+                or not isinstance(runtime.mounts, list)
+                or not all(isinstance(item, dict) for item in runtime.mounts)
+                or not isinstance(runtime.env_vars_injected, list)
+                or not all(isinstance(item, str) for item in runtime.env_vars_injected)
+                or (runtime.mpi_compatibility is not None and not isinstance(runtime.mpi_compatibility, dict))
+                or (record.host is not None and not isinstance(record.host.extra, dict))):
+            raise ValueError("Invalid host or runtime description")
+        return data, record
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid legacy CER document") from exc
 
 
 @dataclass
@@ -543,10 +585,12 @@ class HostEnvCollector:
         """
         import subprocess  # stdlib only — no optional deps needed
 
+        from .collectors.base import probe_environment
+
         def _run(*cmd) -> str:
             try:
                 result = subprocess.run(
-                    list(cmd),
+                    list(cmd), env=probe_environment(),
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -608,18 +652,18 @@ class HostEnvCollector:
 def write_cer(cer: "ContainerExecutionRecord", path: "os.PathLike") -> None:
     """Write *cer* as YAML to *path* (§7-0-1 CER file format).
 
-    Creates parent directories as needed.
+    Creates parent directories as needed. A new record requires an unused path.
 
     Args:
         cer:  ContainerExecutionRecord to serialize.
         path: Destination file path (e.g. ``experiment_dir/cer.yaml``).
     """
-    import os
 
-    path = str(path)
+    from .collectors.publication import atomic_new
+    content = cer.to_yaml().encode("utf-8")
+    read_legacy_yaml(content)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w") as fh:
-        fh.write(cer.to_yaml())
+    atomic_new(path, content)
 
 
 def compute_rsd(values: List[float]) -> float:

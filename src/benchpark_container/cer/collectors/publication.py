@@ -15,6 +15,8 @@ from pathlib import Path, PurePosixPath
 import stat
 import tempfile
 
+from ...util import ValidationError
+
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_BATCH_BYTES = 32 * 1024 * 1024
 MAX_FILES = 256
@@ -88,7 +90,18 @@ def atomic_new(path, raw):
         os.unlink(temp)
 
 
+def require_open(root):
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValidationError("Evidence root must be a real directory")
+    for marker in ("cer.json", FAILURE_RECORD):
+        path = root / marker
+        if path.exists() or path.is_symlink():
+            raise ValidationError("Cannot publish into a finalized CER")
+
+
 def internal_root(root):
+    require_open(root)
     path = Path(root) / INTERNAL
     if path.is_symlink():
         raise ValueError('Symlink collector control directory')
@@ -128,6 +141,16 @@ def private_stage(root):
         yield Path(name)
 
 
+def encode_result(data):
+    """Protect the same JSON types at provider return and before publication."""
+    raw = json.dumps(data, sort_keys=True, allow_nan=False).encode()
+    if len(raw) > MAX_FILE_BYTES:
+        raise ValueError('Collector metadata/file-count budget exceeded')
+    if json.loads(raw) != data:
+        raise ValueError("Collector JSON would change field names or types")
+    return raw
+
+
 def validate_batch(stage, result, expected_name):
     from .base import CollectorResult
     if not isinstance(result, CollectorResult) or result.name != expected_name:
@@ -139,8 +162,8 @@ def validate_batch(stage, result, expected_name):
     if not isinstance(result.errors, list) or not all(isinstance(x, str) for x in result.errors):
         raise ValueError('Invalid collector error list')
     # Refuse NaN, foreign objects and excessive metadata before merger/encoding.
-    raw = json.dumps(vars(result), sort_keys=True, allow_nan=False).encode()
-    if len(raw) > MAX_FILE_BYTES or len(result.files) > MAX_FILES:
+    encode_result(vars(result))
+    if len(result.files) > MAX_FILES:
         raise ValueError('Collector metadata/file-count budget exceeded')
     content = {}
     total = 0
@@ -173,8 +196,7 @@ def publish_batch(root, stage, result, expected_name, existing_observed, existin
     merge_additive(trial_observed, result.observed)
     merge_file_metadata(trial_files, result.files)
     with publication_lock(root):
-        if (Path(root) / 'cer.json').exists():
-            raise ValueError('Cannot publish into a finalized CER')
+        require_open(root)
         validate_files(root, existing_files)
         destinations = {}
         for name, raw in content.items():
@@ -218,6 +240,8 @@ def snapshot_inputs(root, stage, files):
     for name in sorted(files):
         src = checked_path(root, name)
         raw = read_regular(src)
+        if len(raw) != files[name]["bytes"] or hashlib.sha256(raw).hexdigest() != files[name]["sha256"]:
+            raise ValueError("Collector input snapshot changed: " + name)
         total += len(raw)
         if total > MAX_BATCH_BYTES:
             raise ValueError('Legacy collector input snapshot exceeds budget')

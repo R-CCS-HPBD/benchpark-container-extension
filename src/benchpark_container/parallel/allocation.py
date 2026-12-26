@@ -3,9 +3,8 @@
 
 No device discovery, scheduling, masking or exclusivity inference.
 """
-import json
 import re
-from ..util import ValidationError
+from ..util import ValidationError, strict_json
 
 ALLOCATION_ENV = "BPCE_TASK_GPU_ALLOCATIONS"
 
@@ -14,23 +13,14 @@ UUID = re.compile(
 )
 
 
-def _unique_pairs(items):
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValidationError("Duplicate allocation key")
-        result[key] = value
-    return result
-
-
-def _allocation_tasks(shared_environment, expected, backend):
+def _allocation_tasks(shared_environment, count, backend):
     raw = shared_environment.get(ALLOCATION_ENV)
     if not isinstance(raw, str) or len(raw.encode()) > 65536:
         raise ValidationError("Missing or oversized GPU allocation")
 
     try:
-        data = json.loads(raw, object_pairs_hook=_unique_pairs)
-    except ValueError as exc:
+        data = strict_json(raw)
+    except (ValueError, RecursionError) as exc:
         raise ValidationError("Invalid GPU allocation JSON") from exc
 
     if (not isinstance(data, dict)
@@ -38,11 +28,12 @@ def _allocation_tasks(shared_environment, expected, backend):
             or type(data["schema_version"]) is not int
             or data["schema_version"] != 1
             or data["gpu_backend"] != backend
-            or backend == "none"):
+            or backend not in ("amd", "nvidia")):
         raise ValidationError("GPU allocation contract/backend mismatch")
 
     tasks = data["tasks"]
-    if not isinstance(tasks, dict) or set(tasks) != expected:
+    if (not isinstance(tasks, dict) or len(tasks) != count
+            or any(str(i) not in tasks for i in range(count))):
         raise ValidationError("GPU allocation task membership mismatch")
 
     seen = set()
@@ -60,14 +51,20 @@ def _allocation_tasks(shared_environment, expected, backend):
     return tasks
 
 
-def task_gpu_uuids(plan, shared_environment, rank, backend):
-    if (plan.get("schema_version") != 2
-            or ALLOCATION_ENV not in plan.get("coordinator_environment", [])):
+def validated_task_allocations(plan, shared_environment, backend):
+    """Parse the complete owner snapshot once, including unselected ranks."""
+    if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int
+            or plan["schema_version"] != 2 or type(plan.get("tasks")) is not int
+            or plan["tasks"] < 1 or type(plan.get("coordinator_environment")) is not list
+            or ALLOCATION_ENV not in plan["coordinator_environment"]):
         raise ValidationError("GPU allocation requires frozen coordinator input")
 
-    expected = {str(i) for i in range(plan["tasks"])}
-    tasks = _allocation_tasks(shared_environment, expected, backend)
-    if type(rank) is not int or str(rank) not in expected:
+    return _allocation_tasks(shared_environment, plan["tasks"], backend)
+
+
+def task_gpu_uuids(plan, shared_environment, rank, backend):
+    tasks = validated_task_allocations(plan, shared_environment, backend)
+    if type(rank) is not int or not 0 <= rank < plan["tasks"]:
         raise ValidationError("Invalid allocation task rank")
 
     return list(tasks[str(rank)])
@@ -77,4 +74,4 @@ def serial_gpu_uuids(shared_environment, backend):
     """Explicit Owner allocation for one serial execution."""
     if backend not in ("amd", "nvidia"):
         raise ValidationError("Unsupported serial allocation backend")
-    return list(_allocation_tasks(shared_environment, {"0"}, backend)["0"])
+    return list(_allocation_tasks(shared_environment, 1, backend)["0"])

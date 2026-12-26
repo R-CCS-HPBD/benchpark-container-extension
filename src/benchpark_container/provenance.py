@@ -2,12 +2,13 @@
 """Non-mutating optional Git provenance. A snapshot hash is not a Git claim."""
 from pathlib import Path
 import subprocess
+from .util import execution_environment
 
 
 def source_provenance(root, scripts):
     root = Path(root).resolve()
     def git(*args):
-        return subprocess.run(['git', '-C', str(root), *args], capture_output=True,
+        return subprocess.run(['git', '-C', str(root), *args], env=execution_environment(), capture_output=True,
                               text=True, timeout=10)
     try:
         probe = git('rev-parse', '--show-toplevel')

@@ -112,6 +112,7 @@ class ResolutionContext:
     requirements: Mapping
     source_root: str
     provenance: Mapping = field(default_factory=dict)
+    system_root: str = ""  # Read-only location of the selected System's data at Init.
 
     def __post_init__(self):
         for key in ("explicit", "variants", "system", "requirements", "provenance"):

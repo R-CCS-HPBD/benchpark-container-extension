@@ -6,7 +6,6 @@ change the image configuration: source equivalence is NOT a registration claim.
 Source manifests are provenance; stored graph integrity is checked separately.
 """
 import hashlib
-import json
 import os
 import re
 from pathlib import Path
@@ -16,9 +15,9 @@ import subprocess
 import tempfile
 from urllib.parse import unquote, urlparse
 
-from ..util import ValidationError, sha256, atomic_json
-from ..image_store import (verify_layout, select_manifest, digest_value, regular_path,
-                           unique_object, INDEX_TYPES, MANIFEST_TYPES, MAX_METADATA)
+from ..util import ValidationError, execution_environment, sha256, publish_validated_directory, strict_json
+from ..image_store import (filesystem_image, verify_layout, select_manifest, digest_value, regular_path,
+                           image_document, INDEX_TYPES, MANIFEST_TYPES, MAX_METADATA)
 from .config import sync_dir, ensure_directories
 
 
@@ -36,26 +35,81 @@ class ArtifactStore:
 
 
 def _safe_tree(root):
-    for p in Path(root).rglob('*'):
-        if p.is_symlink() or not (p.is_dir() or stat.S_ISREG(p.stat().st_mode)):
-            raise ValidationError('Store tree contains a symlink or special file: ' + str(p))
-
-
-def _sync_tree(root):
-    _safe_tree(root)
-    for path in Path(root).rglob('*'):
-        if path.is_file():
-            with path.open('rb') as f:
-                os.fsync(f.fileno())
-    for path in sorted([p for p in Path(root).rglob('*') if p.is_dir()], reverse=True):
-        sync_dir(path)
-    sync_dir(root)
+    """Enumerate the import without skipping unreadable directories or following links."""
+    pending = [Path(root)]
+    result = []
+    while pending:
+        path = pending.pop()
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            pending.extend(path.iterdir())
+        elif not stat.S_ISREG(st.st_mode):
+            raise ValidationError('Store tree contains a symlink or special file: ' + str(path))
+        result.append(path)
+    return result
 
 
 def _freeze_tree(root):
-    for path in Path(root).rglob('*'):
-        path.chmod(0o555 if path.is_dir() else 0o444)
-    Path(root).chmod(0o555)
+    # Check ownership of the entire staging area before changing any mode.
+    paths = _safe_tree(root)
+    if any(p.is_file() and p.lstat().st_nlink != 1 for p in paths):
+        raise ValidationError("Unexpected hard link in staged catalog object")
+    # A cross-parent directory rename needs write access to update "..".
+    # Seal the top directory only after the move and object verification.
+    for path in reversed(paths[1:]):
+        _seal_object_path(path)
+
+
+def _seal_object_path(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            os.fchmod(fd, 0o555)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            os.fchmod(fd, 0o444)
+        else:
+            raise ValidationError("Catalog candidate changed while sealing")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def local_sif(uri):
+    parsed = urlparse(uri)
+    if parsed.scheme != 'file' or parsed.netloc or '?' in uri or '#' in uri:
+        raise ValidationError('SIF registration requires file:///absolute.sif; fetch remote SIF explicitly first')
+    source = Path(unquote(parsed.path))
+    if (not source.is_absolute() or "\x00" in str(source) or source.is_symlink()
+            or not stat.S_ISREG(source.stat().st_mode)):
+        raise ValidationError('SIF source must be an absolute regular file')
+    return source
+
+
+def local_layout(location):
+    path = Path(location).expanduser()
+    if path.is_symlink() or not path.is_dir():
+        raise ValidationError("OCI layout source must be a directory without a symlink")
+    return path.resolve(strict=True)
+
+
+def finish_import(temp, owned):
+    """Release only this import, including partially sealed candidates."""
+    if os.path.lexists(temp):
+        if not os.path.samestat(owned, temp.lstat()):
+            raise ValidationError("Changed catalog import directory")
+        for path, _, _ in os.walk(temp, followlinks=False):
+            Path(path).chmod(0o700)
+        shutil.rmtree(temp)
+
+
+def verify_local_source(item):
+    """Only a repeat registration revisits the source. Stored validation stays offline."""
+    if item["kind"] == "sif":
+        if sha256(local_sif(item["uri"])) != item["sha256"]:
+            raise ValidationError("Source SIF SHA256 mismatch")
+    elif "oci_layout" in item:
+        verify_layout(local_layout(item["oci_layout"]), item["digest"])
 
 
 def remote_reference(value: str) -> str:
@@ -103,7 +157,11 @@ class Skopeo:
     def run(self, arguments):
         # Registry credentials are consumed by skopeo's normal credential store.
         # Do not persist stdout/stderr/env: they may expose private registry data.
-        result = subprocess.run([self.executable] + arguments, capture_output=True, timeout=self.timeout)
+        try:
+            result = subprocess.run([self.executable] + arguments, capture_output=True,
+                                    timeout=self.timeout, env=execution_environment())
+        except subprocess.TimeoutExpired:
+            raise ValidationError("skopeo " + arguments[0] + " timed out") from None
         if result.returncode:
             raise ValidationError('skopeo ' + arguments[0] + ' failed (exit %d); inspect registry access/trust locally' % result.returncode)
         return result.stdout
@@ -128,10 +186,12 @@ class Skopeo:
         digest = 'sha256:' + hashlib.sha256(raw).hexdigest()
         if declared is not None and digest != declared:
             raise ValidationError('Registry manifest bytes do not match the requested digest')
-        doc = json.loads(raw, object_pairs_hook=unique_object)
-        if not isinstance(doc, dict) or doc.get('schemaVersion') != 2 or doc.get('subject') or doc.get('artifactType'):
-            raise ValidationError('Only runnable OCI/Docker schema-2 sources are supported')
-        if doc.get('mediaType') not in INDEX_TYPES | MANIFEST_TYPES:
+        try:
+            doc = strict_json(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError) as err:
+            raise ValidationError("Invalid registry source manifest") from err
+        image_document(doc)
+        if not isinstance(doc.get('mediaType'), str) or doc['mediaType'] not in INDEX_TYPES | MANIFEST_TYPES:
             raise ValidationError('Unsupported source manifest media type')
         return registry_repository(reference) + '@' + digest, raw
 
@@ -142,22 +202,7 @@ class FilesystemStore(ArtifactStore):
         self.root = Path(root).resolve(strict=True)
 
     def runtime_image(self, artifact):
-        content = artifact['content']
-        managed = {'store_kind': self.kind, 'root': str(self.root),
-                   'relative_path': content['relative_path']}
-        result = {'kind': artifact['kind'], 'platform': artifact['platform'], 'tools': artifact['tools'],
-                  'managed': managed, 'origin': content['origin']}
-        if artifact['kind'] == 'sif':
-            p = self.root / content['relative_path']
-            result.update(uri=p.as_uri(), source=str(p), sif_sha256=content['sif_sha256'])
-        elif artifact['kind'] == 'oci':
-            managed.update({key: content[key] for key in ('stored_digest', 'manifest_digest', 'config_digest')})
-            result.update(uri='managed-oci:' + content['stored_digest'], digest=content['stored_digest'],
-                          source_digest=content['source_digest'])
-        else:
-            raise ValidationError('Unsupported stored artifact kind')
-        return result
-
+        return filesystem_image(self.root, artifact)
 
     def _publish(self, temp, relative, verifier):
         final = self.root / relative
@@ -167,26 +212,25 @@ class FilesystemStore(ArtifactStore):
         if final.exists():
             verifier(final)
             return final
-        _sync_tree(temp)
-        os.rename(temp, final)  # Caller holds the catalog publication lock.
-        _freeze_tree(final)
+        _freeze_tree(temp)
+        # The caller holds the catalog lock. Quarantine our object on a failed
+        # publication check so that a later valid import can still succeed.
+        def verify_and_seal(target):
+            verifier(target)
+            _seal_object_path(target)
+        publish_validated_directory(temp, final, temp.parent, verify=verify_and_seal)
         sync_dir(final.parent)
-        verifier(final)
         return final
 
     def ingest(self, item, skopeo='skopeo', timeout=3600):
         ensure_directories(self.root, 'store/tmp')
         ensure_directories(self.root, 'store/objects')
         temp = Path(tempfile.mkdtemp(prefix='import-', dir=self.root / 'store/tmp'))
+        owned = temp.lstat()
         try:
             if item['kind'] == 'sif':
                 uri = item['uri']
-                parsed = urlparse(uri)
-                if parsed.scheme != 'file' or parsed.netloc or parsed.query or parsed.fragment:
-                    raise ValidationError('SIF registration requires file:///absolute.sif; fetch remote SIF explicitly first')
-                source = Path(unquote(parsed.path))
-                if not source.is_absolute() or source.is_symlink() or not stat.S_ISREG(source.stat().st_mode):
-                    raise ValidationError('SIF source must be an absolute regular file')
+                source = local_sif(uri)
                 before = sha256(source)
                 expected = item.get('sha256', before)
                 digest_value('sha256:' + expected)
@@ -210,7 +254,7 @@ class FilesystemStore(ArtifactStore):
             proof = {}
             transfer = None
             if 'oci_layout' in item:
-                source = Path(item['oci_layout']).expanduser().resolve(strict=True)
+                source = local_layout(item['oci_layout'])
                 before = verify_layout(source, item.get('digest'))
                 _safe_tree(source)
                 shutil.copytree(source, layout, symlinks=True)
@@ -267,17 +311,14 @@ class FilesystemStore(ArtifactStore):
                     'identity_basis': 'managed-artifact', 'import_policy': 'managed-canonical-v1',
                     'source_equivalence': 'NOT_ASSERTED' if transfer else 'LOCAL_COPY_VERIFIED'}
         finally:
-            if temp.exists():
-                for path in [temp] + [p for p in temp.rglob('*') if p.is_dir() and not p.is_symlink()]:
-                    path.chmod(0o700)
-                shutil.rmtree(temp)
+            finish_import(temp, owned)
 
 
 STORES = {'filesystem': FilesystemStore}
 
 
 def store_class(kind):
-    cls = STORES.get(kind)
-    if cls is None or not issubclass(cls, ArtifactStore):
+    cls = STORES.get(kind) if isinstance(kind, str) else None
+    if not isinstance(cls, type) or not issubclass(cls, ArtifactStore):
         raise ValidationError('Unsupported ArtifactStore: ' + str(kind))
     return cls

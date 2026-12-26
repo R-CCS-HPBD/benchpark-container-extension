@@ -53,7 +53,8 @@ class LocalGpu(System):
 
         target = spec.variants["rocm_target"][0]
         if gpu == "amd":
-            if not re.fullmatch(r"gfx[0-9a-f]{3,4}", target):
+            # Match the explicit ISA syntax used by ROCm Stack build and validation.
+            if not re.fullmatch(r"gfx[1-9][0-9a-f]{2,4}", target):
                 raise ValueError("Specify rocm_target for the AMD compute device")
             self.extension_settings["container"]["build_environment"] = {"PYTORCH_ROCM_ARCH": target}
         elif target != "none":

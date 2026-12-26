@@ -8,12 +8,12 @@ patches are performed here.
 """
 from copy import deepcopy
 import importlib.metadata
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 
 from .api import ExtensionError
+from .support.io import read_object, unique_yaml
 
 GROUP = 'benchpark.repositories.v1'
 KINDS = {
@@ -22,7 +22,7 @@ KINDS = {
     'packages': ('repos/spack_repo/benchpark', 'package.py'),
     'systems': ('systems', 'system.py'),
 }
-PROVIDER_NAME = re.compile(r'^[a-z][a-z0-9-]*$')
+PROVIDER_NAME = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
 FEATURE_NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_-]*$')
 
 
@@ -41,7 +41,8 @@ def installed_providers():
             provider = ep.load()()
         except Exception as exc:
             raise ExtensionError('Cannot load repository provider ' + ep.name) from exc
-        if getattr(provider, 'api_version', None) != 1:
+        version = getattr(provider, 'api_version', None)
+        if type(version) is not int or version != 1:
             raise ExtensionError('Unsupported repository provider API: ' + ep.name)
         found[ep.name] = provider
     return found
@@ -85,10 +86,24 @@ def select_repository(context):
         )
         if value is None:
             continue
-        if value.get('provider') != provider_name:
-            raise ExtensionError(
-                'Repository selection owner mismatch: ' + provider_name
-            )
+        if not isinstance(value, dict) or value.get("provider") != provider_name:
+            raise ExtensionError("Repository selection owner mismatch: " + provider_name)
+        if (value.get("name") != name or value.get("kind") != kind or not bound_features
+                or not set(bound_features).issubset(features)
+                or value.get("features") != list(bound_features)):
+            raise ExtensionError("Repository selection target mismatch: " + provider_name)
+        if not all(isinstance(value.get(k), str) and Path(value[k]).is_absolute()
+                   for k in ("source_root", "repository", "object_root", "object_dir")):
+            raise ExtensionError("Repository selection paths missing: " + provider_name)
+        root = Path(value["source_root"])
+        repository = Path(value["repository"])
+        parent = Path(value["object_root"])
+        leaf = Path(value["object_dir"])
+        child = name.replace("-", "_") if kind == "packages" else name
+        if (root != Path(candidate.source_root).resolve() or repository != root / KINDS[kind][0]
+                or parent != repository_object_root(repository, kind) or leaf != parent / child
+                or not (leaf / KINDS[kind][1]).is_file()):
+            raise ExtensionError("Repository selection path mismatch: " + provider_name)
         selected.append(value)
 
     if len(selected) > 1:
@@ -116,17 +131,26 @@ def _directory(path):
     return path
 
 
-def repository_object_root(path, kind):
-    """Inspect native layout without importing any application/experiment code."""
-    import yaml
+def repository_descriptor(path):
+    """Read the same unambiguous descriptor for lookup and presentation."""
     path = _directory(path)
     descriptor = path / 'repo.yaml'
     if not descriptor.is_file() or descriptor.is_symlink():
         raise ExtensionError('Repository descriptor missing or symlinked: ' + str(descriptor))
-    data = yaml.safe_load(descriptor.read_text(encoding='utf-8'))
+    data = unique_yaml(descriptor.read_bytes(), str(descriptor))
     repo = data.get('repo') if isinstance(data, dict) else None
     if not isinstance(repo, dict) or not isinstance(repo.get('namespace'), str) or not repo['namespace']:
         raise ExtensionError('Invalid repository descriptor: ' + str(descriptor))
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", repo["namespace"]):
+        raise ExtensionError("Invalid repository namespace: " + str(descriptor))
+    return repo
+
+
+def repository_object_root(path, kind):
+    """Inspect native layout without importing any application/experiment code."""
+    path = Path(path)
+    descriptor = path / "repo.yaml"
+    repo = repository_descriptor(path)
     default = 'packages' if kind == 'packages' else ''
     sub = repo.get('subdirectory', default)
     if not isinstance(sub, str) or Path(sub).is_absolute() or '..' in PurePosixPath(sub).parts:
@@ -158,12 +182,13 @@ class RepositoryProvider:
         path = Path(source_root)
         if not path.is_absolute():
             raise ExtensionError('Installed repository locator must use an absolute checkout path')
-        if not PROVIDER_NAME.fullmatch(name):
+        if not isinstance(name, str) or not PROVIDER_NAME.fullmatch(name):
             raise ExtensionError('Invalid repository provider name: ' + str(name))
         self.source_root = str(path)
         self.name = name
         self.baseline = baseline or {}
-        if display_name is not None and (not isinstance(display_name, str) or not display_name.strip()):
+        if display_name is not None and (
+                not isinstance(display_name, str) or not display_name.strip() or not display_name.isprintable()):
             raise ExtensionError('Invalid repository display name')
         self.display_name = display_name.strip() if isinstance(display_name, str) else name
         if isinstance(features, str):
@@ -182,6 +207,9 @@ class RepositoryProvider:
             # Experiment and Application repositories are required. The others
             # remain optional, e.g. a container-only application needs no build.
             if kind in ('experiments', 'applications') or path.exists() or path.is_symlink():
+                current = root
+                for part in Path(rel).parts:
+                    current = _directory(current / part)
                 repository_names(path, kind)
                 result[kind] = str(path.resolve())
         return result
@@ -205,9 +233,7 @@ class RepositoryProvider:
             object_root = repository_object_root(repo_path, kind)
             # Match the actual, validated repository descriptor, never a
             # constructed provider name (which is not a stable namespace).
-            import yaml
-            descriptor = yaml.safe_load((repo_path / 'repo.yaml').read_text(encoding='utf-8'))
-            if namespace != descriptor['repo']['namespace']:
+            if namespace != repository_descriptor(repo_path)['namespace']:
                 return None
             names = repository_names(repo_path, kind)
             if name not in names:
@@ -274,9 +300,7 @@ class RepositoryProvider:
             # the legacy UI shows `experiment`.  Only claim namespaced entries
             # from this provider's actual repo.yaml namespace.  Do not claim
             # identically named objects from a different registered repository.
-            import yaml
-            descriptor = Path(paths['experiments']) / 'repo.yaml'
-            namespace = yaml.safe_load(descriptor.read_text(encoding='utf-8'))['repo']['namespace']
+            namespace = repository_descriptor(paths['experiments'])['namespace']
             native_benchmarks = context.get('native_benchmarks', ())
             if not isinstance(native_benchmarks, (tuple, list)) or not all(
                     isinstance(name, str) for name in native_benchmarks):
@@ -388,19 +412,22 @@ class SystemRepositoryProvider(RepositoryProvider):
 
 
 def from_locator(filename):
-    data = json.loads(Path(filename).read_text(encoding='utf-8'))
-    if data.get('schema_version') != 1:
-        raise ExtensionError('Invalid installed repository locator')
-    if data.get('kind') == 'benchpark-system-locator':
-        return SystemRepositoryProvider(
-            data['source_root'], data['name'], data['display_name'], data['base_classes']
-        )
-    if data.get('kind') != 'benchpark-repository-locator':
-        raise ExtensionError('Invalid installed repository locator')
-    return RepositoryProvider(
-        data['source_root'],
-        data['name'],
-        data.get('baseline'),
-        data.get('display_name'),
-        data.get('features', ()),
-    )
+    data = read_object(Path(filename), "installed repository locator")
+    if (type(data.get("schema_version")) is not int or data["schema_version"] != 1
+            or not isinstance(data.get("source_root"), str) or not isinstance(data.get("name"), str)):
+        raise ExtensionError("Invalid installed repository locator")
+    root, name = data["source_root"], data["name"]
+    label = data.get("display_name")
+    if data.get("kind") == "benchpark-system-locator":
+        bases = data.get("base_classes")
+        if (not isinstance(label, str) or not isinstance(bases, list)
+                or not all(isinstance(b, str) and b for b in bases) or len(bases) != len(set(bases))):
+            raise ExtensionError("Invalid system locator")
+        return SystemRepositoryProvider(root, name, label, bases)
+    if data.get("kind") != "benchpark-repository-locator" or not isinstance(data.get("baseline", {}), dict):
+        raise ExtensionError("Invalid installed repository locator")
+    features = data.get("features", [])
+    if (not isinstance(features, list) or not all(isinstance(f, str) for f in features)
+            or len(features) != len(set(features))):
+        raise ExtensionError("Invalid repository activation features")
+    return RepositoryProvider(root, name, data.get("baseline"), label, features)

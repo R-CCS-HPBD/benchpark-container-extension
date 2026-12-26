@@ -24,6 +24,8 @@ API_FILES = tuple(str(p.relative_to(ROOT / "core/files/lib/benchpark"))
 REPOSITORY_CONFIG_TARGET = "lib/benchpark/config.py"
 LEGACY_LOADER_SHA256 = 'da85bc922a9dcc7a8164127528528c7e95b44fedc07771df2fc09f71626dd598'
 V12_LOADER_SHA256 = '78f4d18ee6e7e64a6cbafcd6a2497583654d95eeb451fff85b212f9f71724ef2'
+PRE_MODIFIER_INDENT_LOADER_SHA256 = 'f77f2756f2b86ec972dd791f50bfdc455b2aef4bfe3f3a781d083ebb952c0a52'
+PRE_MARKER_GUARD_LOADER_SHA256 = '42d388553609c4fd5de7db650ac5dbd2e7f56cc85889a616e2be3f72bc2f9caa'
 PRE_LIST_PROVENANCE_LOADER_SHA256 = '0f66a519fa627acac9363fcbc1bc856639cc5f5b54b520602e7754e571eec1a6'
 REPOSITORY_CLASS_BEFORE = 'class Repos(ConfigSection):\n    filename = "repos.yaml"\n    name = "repos"\n'
 REPOSITORY_CLASS_AFTER = 'class Repos(ConfigSection):\n    filename = "repos.yaml"\n    name = "repos"\n\n    @classmethod\n    def try_load(cls, cfg_dir):\n        result = super().try_load(cfg_dir)\n        from benchpark import plugins\n        result.data = plugins.repository_config(result.data, str(result.path.parent))\n        return result\n'
@@ -730,6 +732,8 @@ def make_repository_upgrade_patch(checkout):
 
     old_hash = hashlib.sha256(old_loader.encode()).hexdigest()
     known_loader = old_hash in (
+        PRE_MODIFIER_INDENT_LOADER_SHA256,
+        PRE_MARKER_GUARD_LOADER_SHA256,
         V12_LOADER_SHA256,
         LEGACY_LOADER_SHA256,
         PRE_LIST_PROVENANCE_LOADER_SHA256,
@@ -777,7 +781,7 @@ def make_repository_upgrade_patch(checkout):
                 matches = list(regex.finditer(list_text))
                 if len(matches) != 1:
                     raise ValueError("Unsupported provenance upgrade: " + kind)
-                def rewrite(match):
+                def rewrite(match, kind=kind):
                     indent = match.group("indent")
                     return (
                         indent + "native_benchmarks = benchpark_benchmarks(native_only=True)\n" +
@@ -788,7 +792,11 @@ def make_repository_upgrade_patch(checkout):
         return accounting_text, list_text
 
     changes = []
-    if old_hash == V12_LOADER_SHA256:
+    if old_hash in (PRE_MARKER_GUARD_LOADER_SHA256, PRE_MODIFIER_INDENT_LOADER_SHA256):
+        if not (config_done and accounting_done and list_done and provenance_done):
+            raise ValueError("Incomplete repository integration; inspect before upgrading the routing guard")
+        changes.append(("lib/benchpark/plugins.py", old_loader, expected_loader))
+    elif old_hash == V12_LOADER_SHA256:
         if not config_done or not accounting_done:
             raise ValueError("Incomplete v1.2 repository seam; inspect before upgrade")
         changes.append(("lib/benchpark/plugins.py", old_loader, expected_loader))

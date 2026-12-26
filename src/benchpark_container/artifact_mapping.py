@@ -22,13 +22,14 @@ artifacts:
     revision: e6de...
 """
 
+import hashlib
 import os
 from pathlib import Path
 import re
 
-import yaml
 
-from .util import ValidationError, sha256
+from .yaml_loader import load_yaml_string
+from .util import ValidationError
 
 
 ENVIRONMENT_VARIABLE = "BPCE_ARTIFACT_CONFIG"
@@ -43,7 +44,7 @@ _TEMPLATE_VARIABLE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 def expand_variant_template(template, variants, field="value"):
     """Expand a scalar ``{variant}`` template to one concrete value."""
-    if not isinstance(template, str) or not template:
+    if not isinstance(template, str) or not template.strip():
         raise ValidationError(
             "%s must be a non-empty string" % field
         )
@@ -63,7 +64,7 @@ def expand_variant_template(template, variants, field="value"):
 
         value = values[0]
 
-        if not isinstance(value, (str, int)):
+        if type(value) not in (str, int) or not str(value).strip():
             raise ValidationError(
                 "%s template variable must be scalar: %s"
                 % (field, name)
@@ -128,13 +129,12 @@ def load_artifact_mapping():
         )
 
     try:
-        data = yaml.safe_load(
-            config_path.read_text(encoding="utf-8")
-        )
-    except Exception as exc:
-        raise ValidationError(
-            "Unable to read artifact mapping: " + str(exc)
-        ) from exc
+        content = config_path.read_bytes()
+        data = load_yaml_string(content.decode("utf-8"))
+    except ValidationError as exc:
+        raise ValidationError("Artifact mapping has duplicate or non-string keys") from exc
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValidationError("Unable to read artifact mapping: " + str(config_path)) from exc
 
     if not isinstance(data, dict):
         raise ValidationError("Artifact mapping must be a mapping")
@@ -147,7 +147,7 @@ def load_artifact_mapping():
             + ", ".join(sorted(unknown))
         )
 
-    if data.get("schema_version") != 1:
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ValidationError(
             "Artifact mapping schema_version=1 is required"
         )
@@ -188,7 +188,7 @@ def load_artifact_mapping():
 
         raw_path = declaration.get("path")
 
-        if not isinstance(raw_path, str) or not raw_path:
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             raise ValidationError(
                 "Artifact requires an absolute path: " + logical_id
             )
@@ -205,7 +205,7 @@ def load_artifact_mapping():
 
         kind = item.get("kind")
         if kind is not None and (
-            not isinstance(kind, str) or not kind
+            not isinstance(kind, str) or not kind.strip()
         ):
             raise ValidationError(
                 "Artifact kind must be a non-empty string: " + logical_id
@@ -213,7 +213,7 @@ def load_artifact_mapping():
 
         revision = item.get("revision")
         if revision is not None and (
-            not isinstance(revision, str) or not revision
+            not isinstance(revision, str) or not revision.strip()
         ):
             raise ValidationError(
                 "Artifact revision must be a non-empty string: "
@@ -225,7 +225,7 @@ def load_artifact_mapping():
     provenance = {
         "schema_version": 1,
         "source": str(config_path),
-        "sha256": sha256(config_path),
+        "sha256": hashlib.sha256(content).hexdigest(),
     }
 
     return result, provenance

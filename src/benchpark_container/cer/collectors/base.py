@@ -5,14 +5,31 @@ Collectors add evidence only after benchmark execution. They MUST NOT affect
 condition_id, plan_sha256, command construction, or benchmark success/failure.
 """
 from __future__ import annotations
+import copy
 import dataclasses
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 from typing import Any, Mapping, Sequence
+
+from ...util import json_bytes, strict_json
+
+
+_VISIBLE = ('CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES')
+
+
+def visibility(source=None):
+    """Only device masks belong in the collector context or its serialized request."""
+    source = os.environ if source is None else source
+    return {k: source[k] for k in _VISIBLE if k in source}
+
+
+def probe_environment():
+    # Host commands may require site binaries/libraries and user scratch paths.
+    keys = ('PATH', 'LD_LIBRARY_PATH', 'HOME', 'TMPDIR', 'XDG_CACHE_HOME')
+    return {**{k: os.environ[k] for k in keys if k in os.environ}, **visibility()}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,7 +54,7 @@ class CommandRunner:
     def run(self, argv: Sequence[str], timeout=15.0):
         from .bounded import run_bounded
         try:
-            cp = run_bounded(argv, timeout,
+            cp = run_bounded(argv, timeout, env=probe_environment(),
                 owns_process_group=getattr(self, "owns_process_group", True))
             error = cp.stderr.decode('utf-8', errors='replace')
             if cp.outcome != 'completed':
@@ -52,12 +69,13 @@ class CommandRunner:
 @dataclasses.dataclass
 class CollectorContext:
     attempt: Path
-    env: Mapping[str, str] = dataclasses.field(default_factory=lambda: dict(os.environ))
+    env: Mapping[str, str] = dataclasses.field(default_factory=visibility)
     max_evidence_bytes: int = 8 * 1024 * 1024
     capture_phase: str = "post-execution-finalization"
 
     def __post_init__(self):
         self.attempt = Path(self.attempt)
+        self.env = visibility(self.env)
 
     @property
     def evidence(self):
@@ -114,8 +132,8 @@ def record_command(ctx, result, runner, stem, argv, timeout=15.0):
 
 def json_maybe(text):
     try:
-        return json.loads(text)
-    except (TypeError, json.JSONDecodeError):
+        return strict_json(text)
+    except (TypeError, ValueError, RecursionError):
         return None
 
 
@@ -124,12 +142,12 @@ def merge_additive(dst, src, path=""):
     for key, value in src.items():
         here = f"{path}.{key}" if path else str(key)
         if key not in dst:
-            dst[key] = value
+            dst[key] = copy.deepcopy(value)
             continue
         current = dst[key]
         if isinstance(current, dict) and isinstance(value, dict):
             merge_additive(current, value, here)
-        elif current == value:
+        elif json_bytes(current) == json_bytes(value):
             continue
         else:
             raise ValueError(f"CER collector field collision: {here}")
@@ -138,6 +156,6 @@ def merge_additive(dst, src, path=""):
 def merge_file_metadata(dst, src):
     """Add file metadata without replacing an existing path with different data."""
     for key, value in src.items():
-        if key in dst and dst[key] != value:
+        if key in dst and json_bytes(dst[key]) != json_bytes(value):
             raise ValueError(f"CER collector evidence collision: {key}")
-        dst[key] = value
+        dst[key] = copy.deepcopy(value)

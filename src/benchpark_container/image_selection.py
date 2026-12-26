@@ -2,7 +2,7 @@
 """System capability + instance selection + immutable image request resolution."""
 import os
 from pathlib import Path
-from .contracts import runtime_settings, container_tools
+from .contracts import validate_runtime_registration, runtime_settings, container_tools
 from .util import ValidationError, strict, safe_name, identity
 from .reproducibility import pin_image
 from .catalog.manager import lookup, fixed_release
@@ -20,13 +20,12 @@ def choice(variants, key):
 
 
 def select_runtime(system, variants):
-    if not isinstance(system, dict) or system.get('schema_version') != 3:
+    if (not isinstance(system, dict) or type(system.get('schema_version')) is not int
+            or system['schema_version'] != 3):
         raise ValidationError('System schema_version=3 is required; migrate system.py and re-initialize')
     strict(system, ('schema_version', 'execution', 'runtimes', 'default_runtime', 'platform', 'artifact_roots', 'parallel', 'build_environment',
-                    'setup_timeout_floor_seconds'),
+                    'setup_timeout_floor_seconds', 'resource_limits'),
            'System', ('schema_version', 'execution', 'runtimes', 'platform'))
-    if system['schema_version'] != 3:
-        raise ValidationError('System schema_version=3 is required; migrate system.py and re-initialize')
     if "setup_timeout_floor_seconds" in system:
         from .contracts import validate_setup_timeout
         validate_setup_timeout(system["setup_timeout_floor_seconds"])
@@ -45,12 +44,8 @@ def select_runtime(system, variants):
     runtimes = system['runtimes']
     if not isinstance(runtimes, dict) or not runtimes:
         raise ValidationError('System must declare at least one runtime')
-    for name, data in runtimes.items():
-        safe_name(name, 'runtime')
-        strict(data, ('executable', 'backend_options'), 'runtime capability', ('executable',))
-        runtime_settings(dict(execution, **data, runtime=name))
     default = system.get('default_runtime')
-    if default is not None and default not in runtimes:
+    if default is not None and (not isinstance(default, str) or default not in runtimes):
         raise ValidationError('System default_runtime is not registered')
     selected = choice(variants, 'container_runtime')
     origin = 'explicit'
@@ -62,6 +57,11 @@ def select_runtime(system, variants):
             raise ValidationError('Multiple runtimes are available; set container_runtime or System default_runtime')
     if selected not in runtimes:
         raise ValidationError('Runtime is not registered on this System: ' + selected)
+    for name, data in runtimes.items():
+        safe_name(name, 'runtime')
+        strict(data, ('executable', 'backend_options'), 'runtime capability', ('executable',))
+        if name != selected:
+            validate_runtime_registration(dict(execution, **data, runtime=name))
     runtime = runtime_settings(dict(execution, **runtimes[selected], runtime=selected))
     return runtime, {'selected': selected, 'selection_origin': origin,
                      'system_default': default, 'available': sorted(runtimes)}
@@ -74,6 +74,7 @@ def select_image(system, request, variants, runtime):
     if name == 'default':
         name = request['default_image']
     direct_uri = isinstance(name, str) and ('@sha256:' in name or name.startswith(('docker://', 'file://')))
+    frozen = None
     if direct_uri:
         default = request.get('default_image')
         tools = request.get('image_tools') or (default.get('tools') if isinstance(default, dict) else None) or {'shell': 'bash'}
@@ -96,7 +97,7 @@ def select_image(system, request, variants, runtime):
         strict(name, ('uri', 'tools', 'sha256', 'platform', 'managed', 'accelerator'), 'direct image', ('uri', 'tools', 'managed'))
         if name['managed'] is not False:
             raise ValidationError('Direct images must explicitly declare managed=False; register for retention')
-        image = pin_image(name)
+        image = frozen if frozen is not None else pin_image(name)
         image['tools'] = container_tools(name['tools'])
         if image['kind'] not in backend_class(runtime['runtime'], runtime.get('providers', [])).capabilities.image_kinds:
             raise ValidationError('Selected runtime does not support this image kind')
@@ -151,7 +152,7 @@ def select_image(system, request, variants, runtime):
                    'accelerator': artifact['accelerator'], 'selection_origin': image_origin}
 
 
-def select_base_candidate(system, request, variants):
+def select_base_candidate(system, request, variants, *, runtime=None):
     """Pure per-platform/backend selection; no host/GPU probing or downloads.
 
     Explicit container_image overrides remain authoritative. A candidate is a
@@ -172,7 +173,8 @@ def select_base_candidate(system, request, variants):
         if not isinstance(candidate['runtime'], str) or not candidate['runtime']:
             raise ValidationError('Invalid Base candidate runtime')
         fixed_release(candidate['release'])
-    runtime, _ = select_runtime(system, variants)
+    if runtime is None:
+        runtime, _ = select_runtime(system, variants)
     for candidate in candidates:
         if (candidate['platform'] == system['platform']
                 and candidate['accelerator'] == runtime['gpu']

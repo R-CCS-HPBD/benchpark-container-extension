@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Install from a release checkout into a new private prefix.
+# Use the extension, System definitions and examples from this checkout together.
 if [ -z "${BASH_VERSION:-}" ]; then
     echo "Please run or source install.sh in Bash." >&2
     return 2 2>/dev/null || exit 2
@@ -44,16 +44,29 @@ git -C core checkout -q --detach FETCH_HEAD
 test "$(git -C core rev-parse HEAD)" = "$pin"
 "$python" -I -m venv venv
 py="$prefix/venv/bin/python"
-# Build a copy so that the release checkout stays clean.
-mkdir package
-cp -R "$src"/{src,core,tools,LICENSE,NOTICE,README.md,MANIFEST.in,pyproject.toml} package/
+# Build in the prefix. Developer fixtures and acceptance tools are separate.
+mkdir -p package/tools package/core/files/lib/benchpark
+cp "$src"/{LICENSE,NOTICE,README.md,MANIFEST.in,pyproject.toml} package/
+cp "$src"/tools/{patch_core.py,audit_additive_patch.py,slurm-node-access.patch} package/tools/
+cp "$src/core/files/lib/benchpark/plugins.py" package/core/files/lib/benchpark/
+"$py" -IB - "$src" <<'PY'
+from pathlib import Path
+from shutil import copytree, ignore_patterns
+import sys
+
+src = Path(sys.argv[1])
+ignore = ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store", ".pytest_cache")
+for name in ("benchpark_container", "benchpark_integration", "benchpark_tuning"):
+    copytree(src / "src" / name, Path("package/src") / name, ignore=ignore)
+copytree(src / "examples", "examples", ignore=ignore)
+PY
 "$py" -I -m pip install -r core/requirements.txt ./package
 "$py" -B package/tools/patch_core.py "$prefix/core" --output "$prefix/integration.patch"
 for patch in integration.patch package/tools/slurm-node-access.patch; do
     git -C core apply --check "$prefix/$patch"
     git -C core apply "$prefix/$patch"
 done
-cp -R "$src/examples" examples
+"$py" -IB examples/rcloud/install_runtime.py
 # Core discovers user-config before its bundled config. Keep the original
 # relative repository layout and let installed providers add their own paths.
 mkdir core/user-config
@@ -103,6 +116,8 @@ source "$_BP_ROOT/venv/bin/activate" || return 1
 export BP_CONFIG="$_BP_ROOT/core/user-config"
 export PYTHONPATH="$_BP_ROOT/core/lib" PYTHONNOUSERSITE=1
 export RAMBLE_ROOT="$_BP_ROOT/bootstrap/ramble" SPACK_ROOT="$_BP_ROOT/bootstrap/spack"
+# A previous workspace's setup.sh exported this higher-priority override.
+unset _RAMBLE_PYTHON || return 1
 export RAMBLE_PYTHON="$VIRTUAL_ENV/bin/python" SPACK_PYTHON="$VIRTUAL_ENV/bin/python"
 export PATH="$VIRTUAL_ENV/bin:$_BP_ROOT/core/bin:$RAMBLE_ROOT/bin:$SPACK_ROOT/bin:$PATH"
 export SPACK_DISABLE_LOCAL_CONFIG=1

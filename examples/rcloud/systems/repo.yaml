@@ -1,3 +1,29 @@
 repo:
   namespace: rcloud
   subdirectory: ""
+  # Compatibility only for v3 Systems saved before resource_limits. These
+  # are the reviewed ceilings and defaults for those historical snapshots.
+  # New Systems write their own contract and never consult this table.
+  legacy_slurm_limits:
+    max_nodes: 1
+    max_minutes: 1440
+    queues:
+      a100:        {system_class: A100, gpus: 8, request: null}
+      ai-h100l:    {system_class: AiH100l, gpus: 1, request: null, require_bank: true}
+      ai-l40s:     {system_class: AiL40s, gpus: 8, request: 1}
+      b300:        {system_class: B300, gpus: 8, request: 1}
+      fs-h100:     {system_class: FsH100, gpus: 1, request: 1}
+      ng-dgx-l:    {system_class: NgDgxL, gpus: 2, request: 1}
+      ng-dgx-m0:   {system_class: NgDgxM0, gpus: 1, request: 1}
+      ng-dgx-m2:   {system_class: NgDgxM2, gpus: 1, request: 1}
+      ng-dgx-m3:   {system_class: NgDgxM3, gpus: 1, request: 1}
+      ng-dgx-s:    {system_class: NgDgxS, gpus: 1, request: 1}
+      qc-a100:     {system_class: QcA100, gpus: 8, request: 1, required_batch_options: ['--gres=gpu:1']}
+      qc-gh200:    {system_class: QcGh200, gpus: 1, request: 1}
+      qc-pro6000:  {system_class: QcPro6000, gpus: 2, request: 1}
+      qc-h100:
+        system_class: QcH100
+        gpus: 3
+        request: 1
+        max_gpus_per_node: 1
+        required_step: ['{single_rank_mpi_command} /bin/bash -s <<\BPCE_STEP', BPCE_STEP]

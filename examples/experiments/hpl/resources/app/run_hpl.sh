@@ -153,21 +153,35 @@ if (( PIPE_RC[0] != 0 || PIPE_RC[1] != 0 )); then
 fi
 
 # A performance row alone is insufficient: require a residual-check pass.
-if ! SUMMARY=$(awk -v n="$N" -v nb="$NB" -v p="$P" -v q="$Q" '
+if ! SUMMARY=$(LC_ALL=C awk -v n="$N" -v nb="$NB" -v p="$P" -v q="$Q" '
     function numeric(x) {
-        return x ~ /^[+]?[0-9]+([.][0-9]*)?([eE][+-]?[0-9]+)?$/
+        return x ~ /^[+]?[0-9]+([.][0-9]*)?([eE][+-]?[0-9]+)?$/ &&
+               tolower(sprintf("%.17g", x + 0)) !~ /inf|nan/
     }
-    $1 ~ /^W[A-Z0-9]+$/ && $2 == n && $3 == nb && $4 == p && $5 == q {
-        if ((NF == 7 || (NF == 9 && $8 == "(" && $9 ~ /[)]$/ && numeric(substr($9,1,length($9)-1)))) && numeric($6) && numeric($7) && ($6 + 0) >= 0 && ($7 + 0) > 0) {
-            rows++; seconds = $6; gflops = $7
-        }
+    # Count all candidate rows. A matching row cannot cancel a malformed
+    # row or a measurement for another problem size.
+    $1 ~ /^W[A-Z0-9]+$/ && ($1 ~ /^W[RC][0-9]/ || $2 ~ /^[0-9]/) {
+        rows++
+        suffix = (NF == 9 && $8 == "(" && $9 ~ /[)]$/ && numeric(substr($9,1,length($9)-1)))
+        if ((NF != 7 && !suffix) ||
+            $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $5 !~ /^[0-9]+$/ ||
+            $2 != n || $3 != nb || $4 != p || $5 != q ||
+            !numeric($6) || !numeric($7) || ($7 + 0) <= 0)
+            invalid = 1
+        seconds = $6; gflops = $7
     }
-    /tests? completed and passed residual checks/ { passed += $1 + 0 }
-    /tests? completed and failed residual checks/ { failed += $1 + 0 }
-    /tests? skipped because of illegal input values/ { skipped += $1 + 0 }
-    /FAILED/ { failed++ }
+    /tests? completed and passed residual checks/ {
+        if (++passed != 1 || NF != 7 || $2 !~ /^tests?$/ || $1 !~ /^1$/ || $7 !~ /^checks[,.]?$/) invalid = 1
+    }
+    /tests? completed and failed residual checks/ {
+        if (++failed != 1 || NF != 7 || $2 !~ /^tests?$/ || $1 !~ /^0$/ || $7 !~ /^checks[,.]?$/) invalid = 1
+    }
+    /tests? skipped because of illegal input values/ {
+        if (++skipped != 1 || NF != 8 || $2 !~ /^tests?$/ || $1 !~ /^0$/ || $8 !~ /^values[,.]?$/) invalid = 1
+    }
+    /FAILED/ { invalid = 1 }
     END {
-        if (rows == 1 && passed == 1 && failed == 0 && skipped == 0)
+        if (rows == 1 && passed == 1 && !invalid)
             print seconds, gflops
         else
             exit 1

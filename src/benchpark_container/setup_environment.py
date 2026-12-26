@@ -7,11 +7,12 @@ Prepared prefixes are ordinary immutable artifacts mounted read-only; they are
 not filesystem overlays, and do not change the Catalog SquashFS contract.
 """
 import contextlib
+import hashlib
 import copy
-import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import threading
@@ -20,15 +21,16 @@ import time
 import uuid
 
 from .artifacts import materialize, tree_identity
-from .artifacts import tree_identity_with_inventory
+from .artifacts import tree_identity_with_inventory, _tree_identity_from_rows, _tree_paths, owned_tree_paths
 from .backends import create_backend
 from .backends.base import Mount
+from .backends.session import completed_session
 from .contracts import validate_preparation, validate_accelerator_contract, validate_environment
 from .disposable_inputs import effective_digest, fixed_mounts, input_tree, is_disposable
 from .preparation import prepare_environment
-from .resource_acquisition import prepare_artifacts, resource_lock
-from .util import (ValidationError, atomic_json, check_no_secrets, identity,
-                   inside, sha256, strict)
+from .resource_acquisition import prepare_artifacts, resource_lock, validate_prepared_artifacts
+from .util import (ValidationError, native_image_platform, atomic_json, check_no_secrets, identity,
+                   inside, json_bytes, sha256, strict, strict_json)
 
 from .contracts import SETUP_LIFECYCLE as LIFECYCLE, STACK_VALIDATION_A, uses_stack_validation, validate_setup_contract
 
@@ -48,12 +50,12 @@ def environment_root(spec, resources):
 def _verify_resources(spec, resources):
     for relative, expected in spec["resources"].items():
         path = inside(resources, relative, must_exist=True)
-        if not path.is_file() or sha256(path) != expected:
+        if path.resolve() != path or not path.is_file() or sha256(path) != expected:
             raise ValidationError("Fixed resource has changed: " + relative)
 
 
 def _verify_platform(spec):
-    native = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(platform.machine())
+    native = native_image_platform(platform.machine())
     if native != spec["base"]["platform"]:
         raise ValidationError("Run setup on a target-architecture build node; implicit cross-build is unsupported")
 
@@ -62,7 +64,7 @@ def _seal_tree(root):
     # chmod is accidental-write protection, not an authentication boundary.
     # Container-side read-only binds provide the execution write boundary.
     root = Path(root)
-    for p in sorted(root.rglob("*"), reverse=True):
+    for p in owned_tree_paths(root):
         if not p.is_symlink():
             p.chmod(p.stat().st_mode & ~0o222)
     root.chmod(root.stat().st_mode & ~0o222)
@@ -70,7 +72,7 @@ def _seal_tree(root):
 
 def _files(root, excluded=()):
     result = {}
-    for p in sorted(Path(root).rglob("*")):
+    for p in sorted(_tree_paths(root, skip=excluded)):
         rel = p.relative_to(root).as_posix()
         if any(rel == x or rel.startswith(x + "/") for x in excluded):
             continue
@@ -78,6 +80,8 @@ def _files(root, excluded=()):
             raise ValidationError("Symlink in setup evidence: " + rel)
         if p.is_file():
             result[rel] = {"sha256": sha256(p), "bytes": p.stat().st_size}
+        elif not p.is_dir():
+            raise ValidationError("Special file in setup evidence: " + rel)
     return result
 
 
@@ -86,19 +90,24 @@ def _image_data(image):
             "identity": image.identity, "details": dict(image.details)}
 
 
-def _recipe(spec, resources):
+def _recipe_paths(spec):
     names = set(spec.get("setup_scripts", []))
     # Includes constraints and nested requirement files captured by the resolver.
     if spec.get("requirements"):
         names.update(spec["requirements"])
         names.update("inputs/" + name for name in
                      spec.get("validation", {}).get("requirements", {}).get("files", {}))
+    return sorted(names)
+
+
+def _recipe(spec, resources):
     entries = []
-    for name in sorted(names):
+    for name in _recipe_paths(spec):
         path = inside(resources, name, must_exist=True)
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
         check_no_secrets(text)
-        entries.append({"path": name, "sha256": sha256(path), "text": text,
+        entries.append({"path": name, "sha256": hashlib.sha256(raw).hexdigest(), "text": text,
                         "executable": bool(path.stat().st_mode & 0o111)})
     return entries
 
@@ -137,8 +146,9 @@ def execution_base(spec, record):
         from .image_build import build_base_request
         for name, input_base, output_base in pairs:
             build = record["builder"].get(name)
-            if (not isinstance(build, dict) or build.get("request", {}).get("build") != spec[name]
-                    or build["request"].get("base_request") != build_base_request(input_base, spec[name])
+            if (not isinstance(build, dict) or not isinstance(build.get("request"), dict)
+                    or identity(build["request"].get("build")) != identity(spec[name])
+                    or identity(build["request"].get("base_request")) != identity(build_base_request(input_base, spec[name]))
                     or build.get("output_sha256") != output_base.get("sif_sha256")):
                 raise ValidationError("Prepared image is not bound to its fixed recipe: " + name)
             if name == "benchmark_image_build" and build["request"].get("base_image_identity") != (
@@ -146,6 +156,7 @@ def execution_base(spec, record):
                 raise ValidationError("Benchmark image input does not match Software Stack output")
             from .backends.sif_policy import authorize_build
             request = build["request"]
+            _check_build_evidence(record, name, build, input_base, spec)
             inputs = spec[name].get("inputs", {})
             if "resolve_script" in spec[name]:
                 from .image_build import _resolved_inputs
@@ -178,6 +189,101 @@ def execution_base(spec, record):
     return base
 
 
+def _lock_fields(spec, artifacts, image, environment):
+    return {"schema_version": 1, "platform": spec["base"]["platform"],
+            "base_request": spec["base"], "image": image,
+            "requirement_pins": spec.get("requirement_pins", {}),
+            "resource_hashes": spec["resources"], "artifacts": artifacts,
+            "software_inventory": environment.get("constructed", {}).get("packages", {}),
+            "scope": "observed-environment; dependency-distribution hashes must be in Apps requirement/recipe inputs"}
+
+
+def _input_store(spec):
+    return Path(spec["runtime"]["image_cache"]) / "bpce-inputs-v1"
+
+
+def _check_build_evidence(record, name, build, input_base, spec):
+    request = build["request"]
+    observed = record["builder"].get("runtime")
+    if (not isinstance(observed, dict)
+            or type(request.get("schema_version")) is not int or request["schema_version"] != 1
+            or type(build.get("schema_version")) is not int or build["schema_version"] != 1
+            or build.get("state") != "BUILT" or build.get("key") != identity(request)
+            or request.get("platform") != spec["base"]["platform"]
+            or request.get("accelerator") != spec["runtime"]["gpu"]
+            or request.get("runtime") != {k: observed.get(k) for k in ("name", "version")}
+            or not isinstance(build.get("files"), dict)
+            or build["files"].get("image.sif") != build["output_sha256"]):
+        raise ValidationError("Build record differs from the preparation request")
+    if input_base.get("kind") == "sif" and request.get("base_image_identity") != "sha256:" + input_base["sif_sha256"]:
+        raise ValidationError("Prepared image source differs from the fixed SIF")
+    root = name.replace("_", "-") + "/"
+    files = record["files"]
+    if identity(files.get(root + "record.json")) != identity(_json_metadata(build)):
+        raise ValidationError("Prepared image build evidence differs from the recorded request")
+    for rel, digest in build["files"].items():
+        if rel != "image.sif" and files.get(root + rel, {}).get("sha256") != digest:
+            raise ValidationError("Incomplete prepared build evidence: " + rel)
+
+
+def _json_metadata(value):
+    raw = json_bytes(value) + b"\n"
+    return {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _validate_prepared_claims(record, spec):
+    files = record["files"]
+    for name, meta in files.items():
+        p = Path(name)
+        if (not name or name == "." or "\0" in name or p.as_posix() != name or p.is_absolute()
+                or ".." in p.parts or p.parts[0] in ("layers", "scratch", "ready.json", "record.json")
+                or not isinstance(meta, dict) or set(meta) != {"sha256", "bytes"}
+                or type(meta["bytes"]) is not int or meta["bytes"] < 0
+                or not isinstance(meta["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", meta["sha256"])):
+            raise ValidationError("Invalid prepared evidence name or metadata")
+    builder = record["builder"]
+    if (not isinstance(builder, dict) or builder.get("gpu_runtime_validation") != "not-performed"
+            or builder.get("format") != "readonly-prefixes-v1"
+            or identity(builder.get("runtime_settings")) != identity(_build_runtime_settings(spec))):
+        raise ValidationError("Prepared builder facts disagree with setup")
+    recipe = record["recipe"]
+    names = _recipe_paths(spec)
+    if not isinstance(recipe, list) or len(recipe) != len(names):
+        raise ValidationError("Incomplete prepared recipe")
+    for name, part in zip(names, recipe):
+        if (not isinstance(part, dict) or set(part) != {"path", "sha256", "text", "executable"}
+                or part["path"] != name or type(part["executable"]) is not bool
+                or not isinstance(part["text"], str) or part["sha256"] != spec["resources"].get(name)
+                or hashlib.sha256(part["text"].encode("utf-8")).hexdigest() != part["sha256"]):
+            raise ValidationError("Prepared recipe differs from frozen inputs")
+    # The environment file is written by preparation. The inventory is added
+    # at publication, after moving the prepared tools into their final layer.
+    env = dict(record["software_environment"])
+    inventory = env.pop("prepared_tools_inventory", None)
+    if identity(files.get("environment.json")) != identity(_json_metadata(env)):
+        raise ValidationError("Prepared environment differs from original build evidence")
+    layers = {item["name"]: item["identity"] for item in record["layers"]}
+    if ("python" in layers) != validate_preparation(spec)["pip"]:
+        raise ValidationError("Prepared layers differ from declared dependency preparation")
+    for tag in layers.values():
+        if (not isinstance(tag, dict) or set(tag) != {"entries", "files", "sha256"}
+                or type(tag["files"]) is not int or type(tag["entries"]) is not int
+                or not 0 <= tag["files"] <= tag["entries"]
+                or not isinstance(tag["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", tag["sha256"])):
+            raise ValidationError("Invalid prepared layer identity")
+    if inventory is not None:
+        if (not isinstance(inventory, dict) or inventory.get("scope") != "prepared-tools-tree"
+                or identity(inventory.get("identity")) != identity(layers["tools"])
+                or not isinstance(inventory.get("entries"), dict)):
+            raise ValidationError("Invalid prepared tools inventory")
+        entries = inventory["entries"]
+        if any(not isinstance(entry, dict) or "path" in entry for entry in entries.values()):
+            raise ValidationError("Invalid prepared tools inventory entry")
+        rows = [dict(entries[path], path=path) for path in sorted(entries, key=Path)]
+        if identity(_tree_identity_from_rows(rows)) != identity(layers["tools"]):
+            raise ValidationError("Prepared tools inventory differs from layer identity")
+
+
 def _validate_record(record, spec):
     strict(record, ("schema_version", "kind", "state", "plan_sha256", "plan", "image",
         "artifacts", "software_environment", "layers", "lock", "lock_sha256", "recipe",
@@ -185,11 +291,16 @@ def _validate_record(record, spec):
         ("schema_version", "kind", "state", "plan_sha256", "plan", "image", "artifacts",
          "software_environment", "layers", "lock", "lock_sha256", "recipe", "files", "builder", "record_sha256"))
     data = dict(record); digest = data.pop("record_sha256")
-    if (record["schema_version"] != 1 or record["kind"] != "benchpark-prepared-environment"
+    if (type(record["schema_version"]) is not int or record["schema_version"] != 1
+            or record["kind"] != "benchpark-prepared-environment"
             or record["state"] != "READY" or digest != identity(data)):
         raise ValidationError("Invalid/non-READY prepared environment record")
-    if record["plan_sha256"] != identity(spec) or record["plan"] != spec:
+    if record["plan_sha256"] != identity(spec) or identity(record["plan"]) != record["plan_sha256"]:
         raise ValidationError("Prepared environment belongs to a different concrete plan")
+    if (not isinstance(record["lock"], dict) or not isinstance(record["software_environment"], dict)
+            or not isinstance(record["files"], dict) or not isinstance(record["image"], dict)
+            or not isinstance(record["software_environment"].get("constructed", {}), dict)):
+        raise ValidationError("Invalid prepared lock or activation")
     if uses_stack_validation(spec) and (
             record["lock"].get("final_validation") != STACK_VALIDATION_A
             or "final-validation.json" not in record["files"]
@@ -198,6 +309,10 @@ def _validate_record(record, spec):
                    for name in ("control/expected.tsv", "observed/accepted", "observed/mountinfo",
                                 "observed/environment.tsv", "observed/namespaces.tsv", "release.json"))):
         raise ValidationError("Missing final validation record")
+    if uses_stack_validation(spec):
+        receipt = {"contract": STACK_VALIDATION_A, "layers": record["layers"], "cleanup": "removed"}
+        if identity(record["files"]["final-validation.json"]) != identity(_json_metadata(receipt)):
+            raise ValidationError("Prepared final validation receipt disagrees with the published layers")
     if record["lock_sha256"] != identity(record["lock"]):
         raise ValidationError("Prepared lock identity changed")
     if record["software_environment"].get("state") != "ready":
@@ -207,11 +322,11 @@ def _validate_record(record, spec):
     if "software_stack" in spec:
         expected = ({"status": "passed", "checks": len(spec["image_build"]["checks"])}
                     if "image_build" in spec else None)
-        if record["software_environment"].get("software_stack_validation") != expected:
+        if identity(record["software_environment"].get("software_stack_validation")) != identity(expected):
             raise ValidationError("Prepared Software Stack validation missing or unexpected")
     if (uses_stack_validation(spec) and "benchmark_image_build" in spec
-            and record["software_environment"].get("benchmark_image_validation") != {
-                "status": "passed", "checks": len(spec["benchmark_image_build"]["checks"])}):
+            and identity(record["software_environment"].get("benchmark_image_validation")) != identity({
+                "status": "passed", "checks": len(spec["benchmark_image_build"]["checks"])})):
         raise ValidationError("Prepared Benchmark Image final validation missing")
     if not isinstance(record["layers"], list):
         raise ValidationError("Prepared layers must be a list")
@@ -226,24 +341,26 @@ def _validate_record(record, spec):
         names.add(name)
     if "tools" not in names:
         raise ValidationError("Prepared tools prefix is missing")
-    # Input/target identities cannot be changed by the setup result. Downloaded
-    # inputs may gain only the resolved local location and content identity.
-    declared = spec["artifacts"]
-    if len(declared) != len(record["artifacts"]):
-        raise ValidationError("Prepared artifact count mismatch")
-    for before, after in zip(declared, record["artifacts"]):
-        allowed = ({"location", "host_root", "path", "pinned_inputs"}
-                   if before.get("location") == "download" else {"pinned_inputs"})
-        if any(after.get(k) != v for k, v in before.items() if k not in allowed):
-            raise ValidationError("Prepared artifact declaration mismatch")
-        if set(after) - set(before) - allowed:
-            raise ValidationError("Unknown prepared artifact field")
-        if before.get("location") not in ("download", "external") and before != after:
-            raise ValidationError("Setup modified an output/source artifact")
+    validate_prepared_artifacts(spec["artifacts"], record["artifacts"], _input_store(spec))
+    expected = _lock_fields(spec, record["artifacts"], record["image"], record["software_environment"])
+    keys = set(expected)
+    if uses_stack_validation(spec):
+        keys.add("final_validation")
+    if is_disposable(spec):
+        keys.add("disposable_inputs")
+    if "image_build" in spec or "image_publish" in spec:
+        keys.add("execution_base")
+    if "benchmark_image_build" in spec:
+        keys.add("software_stack_base")
+    if set(record["lock"]) != keys or identity({k: record["lock"][k] for k in expected}) != identity(expected):
+        raise ValidationError("Prepared lock differs from the concrete plan or result")
+    if identity(record["files"].get("lock.json")) != identity(_json_metadata(record["lock"])):
+        raise ValidationError("Prepared lock evidence does not identify the recorded lock")
     if is_disposable(spec):
         fixed = record["lock"].get("disposable_inputs")
         if not isinstance(fixed, dict) or set(fixed) != {"inputs_tree", "mounts"}:
             raise ValidationError("Missing fixed disposable input evidence in prepared lock")
+    _validate_prepared_claims(record, spec)
     execution_base(spec, record)
     check_no_secrets(record)
     return record
@@ -256,36 +373,57 @@ def load_prepared(spec, resources, *, verify_files=True):
     return _read_prepared(spec, resources, root, verify_files)
 
 
+def _validate_ready(ready, record, raw, spec):
+    if not isinstance(record, dict):
+        raise ValidationError("Invalid prepared record")
+    strict(ready, ("schema_version", "plan_sha256", "record_sha256", "record_file_sha256"),
+           "ready reference", ("schema_version", "plan_sha256", "record_sha256", "record_file_sha256"))
+    if (type(ready["schema_version"]) is not int or ready["schema_version"] != 1
+            or ready["plan_sha256"] != identity(spec)
+            or ready["record_file_sha256"] != hashlib.sha256(raw).hexdigest()
+            or ready["record_sha256"] != record.get("record_sha256")):
+        raise ValidationError("Prepared environment reference/checksum mismatch")
+    _validate_record(record, spec)
+
+
 def _read_prepared(spec, resources, root, verify_files):
-    if root.is_symlink() or not root.is_dir():
+    if root.resolve() != root:
+        raise ValidationError("Linked prepared environment directory")
+    if not root.is_dir():
         raise ValidationError("ENVIRONMENT_NOT_PREPARED: run ramble workspace setup")
     ready_path, record_path = root / "ready.json", root / "record.json"
     if ready_path.is_symlink() or record_path.is_symlink():
         raise ValidationError("Symlink in prepared environment references")
     try:
-        ready = json.loads(ready_path.read_text())
-        record = json.loads(record_path.read_text())
+        if not ready_path.is_file() or not record_path.is_file():
+            raise ValidationError("Missing prepared control file")
+        ready = strict_json(ready_path.read_bytes())
+        raw = record_path.read_bytes()
+        record = strict_json(raw)
+        if not isinstance(record, dict):
+            raise ValidationError("Missing prepared object")
     except (OSError, ValueError) as exc:
         raise ValidationError("ENVIRONMENT_NOT_PREPARED: missing/invalid sealed record") from exc
-    strict(ready, ("schema_version", "plan_sha256", "record_sha256", "record_file_sha256"),
-           "ready reference", ("schema_version", "plan_sha256", "record_sha256", "record_file_sha256"))
-    if (ready["schema_version"] != 1 or ready["plan_sha256"] != identity(spec)
-            or ready["record_file_sha256"] != sha256(record_path)
-            or ready["record_sha256"] != record.get("record_sha256")):
-        raise ValidationError("Prepared environment reference/checksum mismatch")
-    _validate_record(record, spec)
+    _validate_ready(ready, record, raw, spec)
     if verify_files:
         _verify_resources(spec, resources)
         if is_disposable(spec) and input_tree(spec, resources) != record["lock"]["disposable_inputs"]["inputs_tree"]:
             raise ValidationError("Disposable input tree changed since Setup")
-        for rel, meta in record["files"].items():
-            p = inside(root, rel, must_exist=True)
-            if p.is_symlink() or not p.is_file() or sha256(p) != meta["sha256"] or p.stat().st_size != meta["bytes"]:
-                raise ValidationError("Prepared build evidence changed: " + rel)
+        if _recipe(spec, resources) != record["recipe"]:
+            raise ValidationError("Prepared recipe does not match the staged files")
+        layers = root / "layers"
+        if (layers.is_symlink() or not layers.is_dir()
+                or {p.name for p in layers.iterdir()} != {layer["name"] for layer in record["layers"]}):
+            raise ValidationError("Unexpected prepared layers")
         for layer in record["layers"]:
-            p = inside(root, layer["path"], must_exist=True)
-            if p.is_symlink() or not p.is_dir() or tree_identity(p) != layer["identity"]:
+            p = layers / layer["name"]
+            if p.is_symlink() or not p.is_dir() or identity(tree_identity(p)) != identity(layer["identity"]):
                 raise ValidationError("Prepared software prefix changed: " + layer["name"])
+        files = _files(root, ("layers", "scratch", "record.json", "ready.json"))
+        if identity(files) != identity(record["files"]):
+            changed = next(k for k in sorted(files.keys() | record["files"].keys())
+                           if identity(files.get(k)) != identity(record["files"].get(k)))
+            raise ValidationError("Prepared build evidence changed: " + changed)
     return root, record
 
 
@@ -341,8 +479,7 @@ def _validation_sessions(rt, image, work, scratch, inputs, mounts, timeout):
 
     @contextlib.contextmanager
     def final_session(shell):
-        shutdown = json.loads((work / "preparation-session/shutdown.json").read_text())
-        if shutdown["mode"] != "END" or shutdown["exit_code"] or shutdown["cleanup_error"]:
+        if not completed_session(work / "preparation-session/shutdown.json"):
             raise ValidationError("Preparation session did not shut down cleanly")
         if any(path.is_relative_to(scratch) for path in _host_mounts()):
             raise ValidationError("Preparation scratch is still mounted")
@@ -367,8 +504,8 @@ def _validation_sessions(rt, image, work, scratch, inputs, mounts, timeout):
                     yield _SessionPreparationPort(session, "validation-session"), private
             finally:
                 rt.prepared_prefixes = ()
-        shutdown = json.loads((work / "validation-session/shutdown.json").read_text())
-        if shutdown["mode"] != "END" or shutdown["exit_code"] or shutdown["cleanup_error"]:
+        if not completed_session(work / "validation-session/shutdown.json",
+                                 observation_timeout=session.terminal_observation_timeout is True):
             raise ValidationError("Final validation session did not shut down cleanly")
         if any(tree_identity(work / layer["path"]) != layer["identity"] for layer in layers):
             raise ValidationError("Fixed prefix changed during final validation")
@@ -391,6 +528,8 @@ def _prepare(spec, resources):
         scope = Ownership(spec, resources).setup()
     else:
         root = environment_root(spec, resources)
+        if root.parent.resolve() != root.parent or (root.parent / ".locks").is_symlink():
+            raise ValidationError("Linked prepared environment or lock directory")
         root.parent.mkdir(parents=True, exist_ok=True)
         @contextlib.contextmanager
         def legacy_setup():
@@ -456,8 +595,7 @@ def _prepare(spec, resources):
                 from .catalog_publication import publish
                 image_base, publication = publish(spec, resources, image, work, timeout)
                 image = rt.resolve_local_image(image_base, timeout)
-            artifacts = prepare_artifacts(spec["artifacts"],
-                Path(spec["runtime"]["image_cache"]) / "bpce-inputs-v1",
+            artifacts = prepare_artifacts(spec["artifacts"], _input_store(spec),
                 offline=spec["setup"]["offline"], timeout=timeout)
             inputs = resources / "inputs"
             verified_inputs = {}
@@ -517,15 +655,9 @@ def _prepare(spec, resources):
                     layers.append({"name": name, "path": "layers/" + name,
                                    "target": "/bpce/" + name, "identity": layer_identity})
                     _seal_tree(dest)
-            lock = {"schema_version": 1, "platform": spec["base"]["platform"],
-                    "base_request": spec["base"], "image": _image_data(image),
-                    "requirement_pins": spec.get("requirement_pins", {}),
-                    "resource_hashes": spec["resources"],
-                    "artifacts": artifacts,
-                    "software_inventory": environment.get("constructed", {}).get("packages", {}),
-                    "scope": "observed-environment; dependency-distribution hashes must be in Apps requirement/recipe inputs"}
+            lock = _lock_fields(spec, artifacts, _image_data(image), environment)
             if isolated:
-                final_check = json.loads((work / "final-validation.json").read_text())
+                final_check = strict_json((work / "final-validation.json").read_bytes())
                 if ({v["name"]: v["identity"] for v in final_check["layers"]} !=
                         {v["name"]: v["identity"] for v in layers}):
                     raise ValidationError("Final validation prefix identity mismatch")
@@ -560,13 +692,9 @@ def _prepare(spec, resources):
             # Preserve scratch construction evidence, but it is never mounted at
             # execution. Only declared prefix artifacts are published for use.
             _seal_tree(work)
-            if isolated:
-                _read_prepared(spec, resources, work, True)
-                from .util import publish_validated_directory
-                publish_validated_directory(work, root, root.parent, "ready.json")
-            else:
-                os.rename(work, root)
-                load_prepared(spec, resources)
+            _read_prepared(spec, resources, work, True)
+            from .util import publish_validated_directory
+            publish_validated_directory(work, root, root.parent, "ready.json")
             return record
         except BaseException as exc:
             if work.exists():
@@ -629,9 +757,13 @@ def retain_prepared(attempt, root, record):
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as output:
             output.write(source.read_bytes())
+    return _prepared_reference(record, sha256(Path(attempt) / "prepared-record.json"))
+
+
+def _prepared_reference(record, file_sha256):
     return {"schema_version": 1, "state": "READY", "plan_sha256": record["plan_sha256"],
             "evidence_root": "source-evidence/prepared-environment",
-            "record": "prepared-record.json", "record_file_sha256": sha256(Path(attempt) / "prepared-record.json"),
+            "record": "prepared-record.json", "record_file_sha256": file_sha256,
             "record_sha256": record["record_sha256"], "lock_sha256": record["lock_sha256"],
             "verification_scope": "hash consistency; not signature/authenticity"}
 
@@ -648,11 +780,58 @@ def verify_cer_prepared(record):
         return
     if record.get("status") == "COMPLETED" and not ref:
         raise ValidationError("Completed schema-3 run has no prepared environment evidence")
-    if is_disposable(spec) and record.get("status") == "COMPLETED":
-        effective_digest(record)
-    if ref:
-        if ref.get("plan_sha256") != identity(spec):
-            raise ValidationError("CER prepared environment plan mismatch")
-        meta = record.get("files", {}).get(ref.get("record"))
-        if not meta or meta.get("sha256") != ref.get("record_file_sha256"):
-            raise ValidationError("CER build record is not bound to retained evidence")
+    if record.get("status") == "COMPLETED":
+        if record["observed"].get("prepared_environment_integrity_after") != "verified":
+            raise ValidationError("Completed CER lacks successful prepared environment integrity check")
+        if is_disposable(spec):
+            effective_digest(record)
+    if ref is None:
+        return
+    fields = ("schema_version", "state", "plan_sha256", "evidence_root", "record",
+              "record_file_sha256", "record_sha256", "lock_sha256", "verification_scope")
+    strict(ref, fields, "prepared reference", fields)
+    if ref["plan_sha256"] != identity(spec):
+        raise ValidationError("CER prepared environment plan mismatch")
+    if identity(ref) != identity(_prepared_reference(ref, ref["record_file_sha256"])):
+        raise ValidationError("Invalid CER prepared environment reference")
+    files = record.get("files", {})
+    for name in ("prepared-record.json", "prepared-ready.json", "prepared-lock.json"):
+        meta = files.get(name)
+        if not isinstance(meta, dict) or "kind" in meta:
+            raise ValidationError("Missing or linked prepared control file: " + name)
+    if files["prepared-record.json"].get("sha256") != ref["record_file_sha256"]:
+        raise ValidationError("CER build record is not bound to retained evidence")
+
+
+def verify_retained_prepared(root, record):
+    """Reconcile archived controls and observations after files[] validation.
+
+    Use only the copies inside the attempt, even after generation release.
+    """
+    verify_cer_prepared(record)
+    observed = record["observed"]
+    ref = observed["prepared_environment"]
+    raw = (root / "prepared-record.json").read_bytes()
+    prepared = strict_json(raw)
+    ready = strict_json((root / "prepared-ready.json").read_bytes())
+    spec = record["resolved"]
+    _validate_ready(ready, prepared, raw, spec)
+    if identity(ref) != identity(_prepared_reference(prepared, hashlib.sha256(raw).hexdigest())):
+        raise ValidationError("CER prepared environment reference mismatch")
+    files = record["files"]
+    if files["prepared-lock.json"]["sha256"] != prepared["files"]["lock.json"]["sha256"]:
+        raise ValidationError("CER prepared lock differs from the retained Setup lock")
+    for rel, expected in prepared["files"].items():
+        kept = files.get(ref["evidence_root"] + "/" + rel)
+        if not kept or "kind" in kept or any(kept.get(k) != v for k, v in expected.items()):
+            raise ValidationError("CER lacks original preparation evidence: " + rel)
+    if record.get("status") == "COMPLETED":
+        if identity(observed.get("software_environment")) != identity(prepared["software_environment"]):
+            raise ValidationError("CER software observation differs from Setup")
+        image = prepared["image"]
+        expected = {"kind": image["kind"], "identity": image["identity"], **image["details"]}
+        if identity(observed.get("image")) != identity(expected):
+            raise ValidationError("CER image observation differs from Setup")
+        if is_disposable(spec):
+            from .disposable_inputs import verify_archived_environment
+            verify_archived_environment(root, record, prepared)

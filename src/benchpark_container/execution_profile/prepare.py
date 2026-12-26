@@ -14,9 +14,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from .common import (ProfileError, atomic_new, check_seal, identity, need, read_json,
+from .common import (ProfileError, atomic_new, identity, need, read_json,
                      sealed, sha_file, allowed_path)
 from .model import host_fingerprint, validate_profile
+from .receipt import verify_fingerprints, verify_receipt
 
 MAX_LOG = 1024 * 1024
 
@@ -40,39 +41,6 @@ def fingerprints(entries: list[dict], roots: list[str], *, require_hash: bool = 
     return found
 
 
-def verify_fingerprints(entries: list[dict]) -> None:
-    for item in entries:
-        path = Path(item["path"])
-        need(str(path.resolve()) == item["realpath"], "Dependency link target changed: " + item["id"])
-        need(sha_file(path) == item["sha256"], "Prepared dependency changed: " + item["id"])
-        need(not path.stat().st_mode & 0o022, "Prepared dependency became writable to others")
-        if item["executable"]:
-            need(os.access(path, os.X_OK), "Prepared executable not executable")
-
-
-def verify_receipt(receipt: dict, profile: dict, policy: dict) -> dict:
-    validate_profile(profile, policy)
-    body = check_seal(receipt)
-    need(body.get("schema_version") == 1 and body.get("status") == "PREPARED", "Receipt is not prepared")
-    need(body.get("profile_sha256") == identity(profile), "Receipt profile mismatch")
-    need(body.get("policy_sha256") == identity(policy), "Receipt site policy mismatch")
-    need(body.get("host") == host_fingerprint(), "Receipt host changed")
-    expected_inputs = profile["preparation"]["inputs"]
-    expected_outputs = profile["preparation"]["outputs"]
-    for key, expected in (("inputs", expected_inputs), ("outputs", expected_outputs)):
-        entries = body.get(key)
-        need(type(entries) is list and len(entries) == len(expected), "Receipt file set changed")
-        by_id = {e["id"]: e for e in entries}
-        need(len(by_id) == len(entries) and set(by_id) == {e["id"] for e in expected}, "Receipt file IDs differ")
-        for original in expected:
-            e = by_id[original["id"]]
-            need(e["path"] == original["path"] and e["executable"] == original["executable"], "Receipt file contract differs")
-            if original["sha256"] is not None:
-                need(e["sha256"] == original["sha256"], "Receipt changed pinned digest")
-        verify_fingerprints(entries)
-    return receipt
-
-
 def _terminate(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -94,15 +62,17 @@ def bounded_command(argv: list[str], cwd: Path, logfile: Path, env: dict, timeou
     proc = None
     try:
         with os.fdopen(fd, "wb") as log, selectors.DefaultSelector() as selector:
+            deadline = time.monotonic() + timeout
+            timeout_error = "Setup timeout; no prepared receipt was published"
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=True)
             selector.register(proc.stdout, selectors.EVENT_READ)
-            start = time.monotonic()
             size = 0
             while selector.get_map():
-                if time.monotonic() - start > timeout:
-                    raise ProfileError("Setup timeout; no prepared receipt was published")
-                for key, _ in selector.select(0.1):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ProfileError(timeout_error)
+                for key, _ in selector.select(min(0.1, left)):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
                         selector.unregister(key.fileobj)
@@ -112,9 +82,19 @@ def bounded_command(argv: list[str], cwd: Path, logfile: Path, env: dict, timeou
                     size += len(chunk)
                     if size > MAX_LOG:
                         raise ProfileError("Setup log limit exceeded")
-            return proc.wait(timeout=max(1, timeout - (time.monotonic() - start)))
+            # EOF can precede process exit. Waiting must not grant a new budget.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ProfileError(timeout_error)
+            try:
+                result = proc.wait(timeout=left)
+            except subprocess.TimeoutExpired:
+                raise ProfileError(timeout_error) from None
+            if time.monotonic() > deadline:
+                raise ProfileError(timeout_error)
+            return result
     except BaseException:
-        if proc is not None:
+        if proc is not None and proc.returncode is None:
             _terminate(proc)
         raise
     finally:

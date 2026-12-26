@@ -6,7 +6,6 @@ A checkout may follow a branch. The observed commit AND captured bytes are retai
 """
 from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -15,6 +14,7 @@ import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
 from .api import ExtensionError, ResourceSpec, digest
+from .support.io import read_object, unique_yaml
 
 INDEX = "benchmarks.yaml"
 PREFIX = "benchmark-source/repository"
@@ -54,24 +54,9 @@ def checked_path(root, rel):
     return p
 
 
-def _read_declared_index(root):
-    import yaml
-    class UniqueLoader(yaml.SafeLoader):
-        pass
-    def mapping(loader, node, deep=False):
-        out = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if not isinstance(key, str) or key in out:
-                raise ExtensionError("Duplicate/non-string key in benchmarks.yaml")
-            out[key] = loader.construct_object(value_node, deep=deep)
-        return out
-    UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
-    path = checked_path(root, INDEX)
-    if path.stat().st_size > MAX_FILE_BYTES:
-        raise ExtensionError("Oversized benchmark index")
-    data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueLoader)
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
+def _read_declared_index(body):
+    data = unique_yaml(body, INDEX)
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
         raise ExtensionError("benchmark index schema_version=1 is required")
     if set(data) - {"schema_version", "name", "benchmarks"}:
         raise ExtensionError("Unknown benchmark index field")
@@ -106,7 +91,8 @@ def read_index(root):
     installed Python distribution. Shared sources still need explicit hints.
     """
     root = Path(root).resolve()
-    index = (_read_declared_index(root) if (root / INDEX).exists() or (root / INDEX).is_symlink()
+    body = _index_bytes(root)
+    index = (_read_declared_index(body) if body is not None
              else {"schema_version": 1, "name": root.name, "benchmarks": {}})
     entries = dict(index["benchmarks"])
     for path in sorted((root / "experiments").glob("*/experiment.py")):
@@ -133,13 +119,20 @@ def read_index(root):
 
 def _index_bytes(root):
     p = Path(root) / INDEX
-    return checked_path(root, INDEX).read_bytes() if p.exists() or p.is_symlink() else None
+    if not p.exists() and not p.is_symlink():
+        return None
+    p = checked_path(root, INDEX)
+    if not p.is_file():
+        raise ExtensionError("Expected regular file for benchmark index")
+    if p.stat().st_size > MAX_FILE_BYTES:
+        raise ExtensionError("Oversized benchmark index")
+    return p.read_bytes()
 
 
 def find_source_root(experiment_dir):
     directory = Path(experiment_dir).resolve()
     for p in (directory, *directory.parents):
-        if (p / INDEX).exists():
+        if (p / INDEX).exists() or (p / INDEX).is_symlink():
             return p
         if (p / "experiments/repo.yaml").is_file() and (p / "repos/ramble_applications/repo.yaml").is_file():
             from .repository_provider import registered_roots
@@ -163,14 +156,19 @@ def _git(root, *args):
 def _public_remote(value):
     if not value:
         return None
-    if "://" in value:
+    if "://" not in value:
+        # Also strip query and fragment from Git scp-style remotes.
+        return re.split(r"[?#]", value, maxsplit=1)[0]
+    try:
         p = urlsplit(value)
         host = p.hostname or ""
+        if ":" in host:
+            host = "[" + host + "]"
         if p.port:
             host += ":" + str(p.port)
         return urlunsplit((p.scheme, host, p.path, "", ""))
-    # SSH scp-style user@host:path contains no password; do not dump .git/config.
-    return value
+    except ValueError:
+        return None
 
 
 def git_identity(root):
@@ -183,12 +181,15 @@ def git_identity(root):
     gitdir = _git(root, "rev-parse", "--absolute-git-dir")
     if gitdir:
         receipt = Path(gitdir) / "benchpark-acquisition.json"
-        if receipt.is_file():
+        if receipt.is_file() and not receipt.is_symlink():
             try:
-                acquired = json.loads(receipt.read_text())
-                if acquired.get("resolved_commit") == commit:
-                    requested = acquired.get("requested_ref")
-            except (OSError, ValueError):
+                acquired = read_object(receipt, "acquisition receipt")
+                ref = acquired.get("requested_ref")
+                if (acquired.get("resolved_commit") == commit and isinstance(ref, str)
+                        and ref and ref.isprintable() and not any(c in ref for c in " :?#")):
+                    requested = ref
+            except ExtensionError:
+                # Optional hint only. The observed Git commit remains primary.
                 pass
     status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
     return {"status": "available", "url": _public_remote(_git(root, "remote", "get-url", "origin")),
@@ -205,7 +206,10 @@ def _files(root, rel):
         return
     if not p.is_dir():
         raise ExtensionError("Source is not a regular file/directory: " + rel)
-    for parent, dirs, names in os.walk(p, followlinks=False):
+    def fail(exc):
+        raise ExtensionError("Cannot enumerate declared source: " + rel) from exc
+
+    for parent, dirs, names in os.walk(p, followlinks=False, onerror=fail):
         for d in dirs:
             if (Path(parent) / d).is_symlink():
                 raise ExtensionError("Source directory symlink: " + str(Path(parent) / d))
@@ -247,8 +251,8 @@ def capture_source(repository, name, *, extra_shared=(), experiment_files=None):
     if extra_shared:
         entry = dict(entry, shared=sorted(set(entry.get("shared", [])) | set(extra_shared)))
     for key, filename in (("experiment", "experiment.py"), ("application", "application.py"), ("package", "package.py")):
-        if entry.get(key):
-            checked_path(root, entry[key] + "/" + filename)
+        if entry.get(key) and not checked_path(root, entry[key] + "/" + filename).is_file():
+            raise ExtensionError("Expected regular file for " + filename)
     git_before = git_identity(root)
     paths = {}
     for rel in roots:

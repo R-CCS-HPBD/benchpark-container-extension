@@ -9,7 +9,7 @@ sys.path.insert(0, sys.argv[1])
 from benchpark_profiler.selection import bind_selection, verify_selection
 from benchpark_profiler.selection_schema import UNBOUND_WORKLOAD
 from benchpark_profiler.bundle import verify_bundle
-from benchpark_profiler.common import load_json, sha256
+from benchpark_profiler.common import digest, load_json, sha256
 
 template, dest = map(Path, sys.argv[2:4])
 checksum, wid, case, executable, parallel = sys.argv[4:9]
@@ -24,7 +24,7 @@ if not dest.exists():
 
 final = verify_selection(dest)
 if (final["workload_identity"] != wid
-        or final["selection"] != initial["selection"]):
+        or digest(final["selection"]) != digest(initial["selection"])):
     raise ValueError("Bound selection differs from template")
 
 # Verify cache reuse against the original frozen template.
@@ -33,19 +33,24 @@ for a, b in zip(initial["captures"], final["captures"], strict=True):
     left = verify_bundle(template / a["bundle"], a["manifest_sha256"])
     right = verify_bundle(dest / b["bundle"], b["manifest_sha256"])
     left["selection_binding"]["workload_identity"] = wid
-    if left != right:
+    if digest(left) != digest(right):
         raise ValueError("Bound request differs from frozen template")
     old = load_json(template / a["bundle"] / "manifest.json")
     new = load_json(dest / b["bundle"] / "manifest.json")
-    for manifest in (old, new):
+    for kind, manifest in (("frozen", old), ("bound", new)):
+        # Both copies must be well-formed before normalizing the one request
+        # whose contents and size legitimately change during binding.
+        if (type(manifest["schema_version"]) is not int
+                or any(set(item) != {"sha256", "bytes"} or type(item["bytes"]) is not int
+                       for item in manifest["files"].values())):
+            raise ValueError(f"Invalid {kind} bundle metadata")
         manifest.pop("request_sha256")
         manifest["files"].pop("request.json")
-    if old != new:
+    if digest(old) != digest(new):
         raise ValueError("Bound resources differ from frozen template")
 
 if policy is not None:
     from benchpark_profiler.measurement_plan import build_co_capture_layout
-    from benchpark_profiler.common import digest
     index_hash = sha256(dest/"selection.json")
     layout = build_co_capture_layout(dest,index_hash,case_id=case,
         workload_identity=wid,primary_capture_id=policy["primary_capture_id"])
@@ -89,6 +94,46 @@ print(json.dumps(result))
 """
 
 
+def _template(spec, resources):
+    """Compare all template resources with Init before writing or invoking the worker."""
+    from .contracts import executable_value
+    from .profiler_interop import _file, _load
+    from .util import ValidationError, sha256
+
+    p = spec["profiler"]
+    if p.get("enabled") is not True:
+        raise ValidationError("Selection requires enabled Profiler")
+    if set(p) != {"enabled", "python", "executable_id", "selection_template"}:
+        raise ValidationError("Unexpected Profiler template fields or job version")
+    if spec.get("executables") != [p["executable_id"]]:
+        raise ValidationError("Selection target differs from owner executable")
+    executable_value(p["python"], "Profiler image Python")
+    template = p["selection_template"]
+    prefix = "profiler/selection/template"
+    if not isinstance(template, dict) or template.get("resource") != prefix:
+        raise ValidationError("Invalid template resource location")
+    rel = prefix + "/selection.json"
+    index_path = _file(resources, rel)
+    checksum = sha256(index_path)
+    if checksum != template.get("index_sha256") or checksum != spec["resources"].get(rel):
+        raise ValidationError("Selection template index changed")
+    registered = {key for key in spec["resources"] if key.startswith(prefix+"/")}
+    for item in (resources / prefix).rglob("*"):
+        if item.is_symlink():
+            raise ValidationError("Selection template resource symlink")
+        if item.is_dir():
+            continue
+        key = item.relative_to(resources).as_posix()
+        if not item.is_file() or key not in registered or sha256(item) != spec["resources"][key]:
+            if key.endswith("/runtime/worker.pyz"):
+                raise ValidationError("Frozen binding implementation changed")
+            raise ValidationError("Selection template resource changed")
+        registered.remove(key)
+    if registered:
+        raise ValidationError("Missing selection template resource")
+    return template, prefix, checksum, _load(index_path)
+
+
 def bind_concrete_selection(spec, resources):
     """Bind only after Ramble has expanded the owner workload."""
     from .profiler_interop import parallel_capture_scope
@@ -101,22 +146,14 @@ def bind_concrete_selection(spec, resources):
     from pathlib import Path
     from .planning import workload_identity, _condition_payload
     from .profiler_interop import _file, _verify_frozen_bundle
-    from .util import ValidationError, identity, sha256
+    from .util import ValidationError, execution_environment, identity, sha256, strict_json
 
     p = spec.get("profiler", {})
     if "selection_template" not in p:
         return spec
     spec = deepcopy(spec)
-    t = p["selection_template"]
     resources = Path(resources).resolve()
-    prefix = "profiler/selection/template"
-    if t["resource"] != prefix:
-        raise ValidationError("Invalid template resource location")
-    index_path = _file(resources, prefix + "/selection.json")
-    checksum = sha256(index_path)
-    if checksum != t["index_sha256"]:
-        raise ValidationError("Selection template index changed")
-    index = json.loads(index_path.read_text())
+    t, prefix, checksum, index = _template(spec, resources)
     entries = [e for e in index["captures"] if e["case_id"] == t["case_id"]]
     policy = t.get("co_capture_policy")
     if "co_capture_policy" in t:
@@ -124,8 +161,6 @@ def bind_concrete_selection(spec, resources):
         if len(entries) < 2 or any(
                 e["pending"] != ["CO_CAPTURE_PLAN_REQUIRED"] for e in entries):
             raise ValidationError("MEASUREMENT_PLAN_REQUIRED")
-        if spec["resources"].get(prefix+"/selection.json") != checksum:
-            raise ValidationError("Selection resource identity mismatch")
     elif len(entries) != 1 or entries[0]["pending"]:
         raise ValidationError("MEASUREMENT_PLAN_REQUIRED")
     rel = prefix + "/" + entries[0]["bundle"] + "/runtime/worker.pyz"
@@ -149,10 +184,10 @@ def bind_concrete_selection(spec, resources):
              t["case_id"], p["executable_id"],
              parallel_capture_scope(spec["parallel"]) if spec.get("parallel") else "no",
              json.dumps(policy)],
-            capture_output=True, text=True)
+            env=execution_environment(), capture_output=True, text=True)
     if result.returncode:
         raise ValidationError("Selection binding failed: " + result.stderr[-2000:])
-    data = json.loads(result.stdout)
+    data = strict_json(result.stdout)
     if policy is not None:
         if identity(data["layout"]) != data["layout_sha256"]:
             raise ValidationError("Composed layout identity mismatch")
@@ -193,12 +228,10 @@ def bind_concrete_selection(spec, resources):
 
 def bind_independent_cases(spec, resources, *, case_ids, max_workload_groups):
     """Prepare explicit independent cases; never launch or approve execution."""
-    import json
     from copy import deepcopy
     from pathlib import Path
     from .planning import workload_identity
-    from .profiler_interop import _file
-    from .util import ValidationError, sha256
+    from .util import ValidationError
 
     if (not isinstance(case_ids, list) or not case_ids
             or any(not isinstance(c, str) or not c for c in case_ids)
@@ -213,20 +246,8 @@ def bind_independent_cases(spec, resources, *, case_ids, max_workload_groups):
     if not p.get("enabled") or "selection_template" not in p:
         raise ValidationError("Frozen selection template required")
 
-    t = p["selection_template"]
-    prefix = "profiler/selection/template"
-    if t["resource"] != prefix:
-        raise ValidationError("Invalid selection template resource")
-
-    rel = prefix + "/selection.json"
     resources = Path(resources).resolve()
-    index_path = _file(resources, rel)
-    checksum = sha256(index_path)
-    if (checksum != t["index_sha256"]
-            or checksum != spec["resources"].get(rel)):
-        raise ValidationError("Selection template index changed")
-
-    index = json.loads(index_path.read_text())
+    _, _, _, index = _template(spec, resources)
     cases = {c["case_id"]: c for c in index["selection"]["cases"]}
 
     for case in case_ids:

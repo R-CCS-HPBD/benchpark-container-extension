@@ -12,7 +12,6 @@ Design boundary:
 """
 import fcntl
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -25,13 +24,14 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from .util import (ValidationError, atomic_json, check_no_secrets, identity,
-                   inside, sha256, expand)
+from .util import (ValidationError, native_image_platform, atomic_json, check_no_secrets, identity,
+                   inside, sha256, expand, strict_json, json_bytes)
 from .artifacts import materialize
 from .reproducibility_rules import validate_model_artifacts, canonical
 from .cer.recording import start_run, finish_run
+from .cer.outcome import runtime_cleanup_failed
 from .cer.source_evidence import retain_source_evidence
-from .contracts import (runtime_settings, validate_targets, validate_accelerator_contract,
+from .contracts import (runtime_settings, execution_timeout, validate_targets, validate_accelerator_contract,
                         validate_preparation, validate_environment, ROOT, INPUTS, WORK, BENCHMARK_SCRIPT)
 from .preparation import prepare_environment, EnvironmentBuildError, validate_layer_inventory, dependency_check_delta
 
@@ -222,9 +222,7 @@ def execute(spec, resources, run_root, execution_context=None, *,
         validate_accelerator_contract(spec)
         needs = validate_preparation(spec)
         validate_environment(spec["environment"], needs["python"])
-        timeout = float(spec["timeout_seconds"])
-        if not 0 < timeout <= 7 * 86400:
-            raise ValidationError("Invalid timeout_seconds")
+        timeout = execution_timeout(spec.get("timeout_seconds"))
         for relative, expected in spec["resources"].items():
             p = inside(resources, relative, must_exist=True)
             if sha256(p) != expected:
@@ -234,7 +232,7 @@ def execute(spec, resources, run_root, execution_context=None, *,
             record["observed"]["benchmark_source"] = source
         expected = spec["base"].get("platform", "unverified")
         architecture = record["observed"]["host"]["machine"]
-        native = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(architecture)
+        native = native_image_platform(architecture)
         if expected != "unverified" and expected != native:
             raise ValidationError("Declared image platform does not match execution host")
         if environment_snapshot is not None:
@@ -284,6 +282,11 @@ def execute(spec, resources, run_root, execution_context=None, *,
 
         script = "set -euo pipefail\n" + "\n".join(spec["command"]) + "\n"
         (scratch / "benchmark.sh").write_text(script, encoding="utf-8")
+        if "measurement" in spec:
+            record["observed"]["benchmark_script_sha256"] = sha256(scratch / "benchmark.sh")
+            submission = Path.cwd() / "execute_experiment"
+            if submission.is_file() and not submission.is_symlink():
+                record["observed"]["submission_sha256"] = sha256(submission)
         environment = dict(spec["environment"])
         if execution_context is not None:
             passed = execution_context.environment()
@@ -426,8 +429,8 @@ def execute(spec, resources, run_root, execution_context=None, *,
                 code,state = run_logged(
                     prepared.argv,attempt/"benchmark.log",timeout,
                     prepared.host_environment, **launch_options)
-            if disposable:
-                prepared.report_outcome(code, state)
+            prepared.report_outcome(code, state)
+            if disposable or "measurement" in spec:
                 record["result"]["runtime_process_exit_code"] = code
             record["result"].update(exit_code=code,
                 benchmark_process_seconds=time.monotonic() - measurement_start,
@@ -470,8 +473,7 @@ def execute(spec, resources, run_root, execution_context=None, *,
                     code, record["status"] = 1, "EXECUTION_ERROR"
                     record["result"].update(exit_code=1, failure_phase="cleanup")
             record["observed"]["runtime_invocations"] = rt.events
-            cleanup_errors = [e for e in rt.events if e.get("cleanup") in ("failed", "unconfirmed")]
-            if cleanup_errors:
+            if runtime_cleanup_failed(rt.events):
                 record["result"]["runtime_cleanup_failed"] = True
                 if disposable:
                     _disposable_failure(record["result"], "", "DISPOSABLE_CLEANUP_UNCONFIRMED")
@@ -485,7 +487,8 @@ def execute(spec, resources, run_root, execution_context=None, *,
                         raise ValidationError("No recorded outcome for the disposable payload")
                     verify_disposable_invocations(attempt, rt.events, expected_invocations,
                         payload_outcome=(record["result"]["runtime_process_exit_code"], state),
-                        policy=spec["runtime"]["backend_options"]["rootfs"])
+                        policy=spec["runtime"]["backend_options"]["rootfs"],
+                        runtime_version=record["observed"]["runtime"]["version"])
                     record["observed"]["disposable_integrity"] = "verified"
                 except (OSError, ValueError) as error:
                     record["observed"]["disposable_integrity"] = "failed"
@@ -537,9 +540,18 @@ def execute(spec, resources, run_root, execution_context=None, *,
         partial = attempt / "environment.json"
         if partial.is_file() and "software_environment" not in record["observed"]:
             try:
-                record["observed"]["software_environment"] = json.loads(partial.read_text())
-            except (OSError, ValueError):
-                pass
+                if partial.is_symlink():
+                    raise ValidationError("Linked partial environment")
+                recovered = strict_json(partial.read_bytes())
+                if (not isinstance(recovered, dict)
+                        or recovered.get("state") not in ("preparing", "failed", "ready")):
+                    raise ValidationError("Invalid partial environment")
+                # A bad diagnostic (including a lone UTF-16 surrogate) must
+                # not prevent the original failure from being sealed.
+                json_bytes(recovered)
+                record["observed"]["software_environment"] = recovered
+            except (OSError, ValueError, RecursionError):
+                record["result"]["environment_record_error"] = "Invalid partial environment"
         if execution_context is not None:
             try:
                 probe_ok = execution_context.capture_probe(attempt, record)
@@ -632,6 +644,12 @@ def execute(spec, resources, run_root, execution_context=None, *,
             else:
                 finish_run(attempt, record)
             print("BPCE_CER=" + str(attempt / "cer.json"), file=sys.stderr)
+            if "measurement" in spec:
+                from .measurement import record_attempt
+                try:
+                    record_attempt(resources, record)
+                except (ValueError, OSError, KeyError, TypeError, RuntimeError) as error:
+                    print("BPCE_ATTEMPT_UNAVAILABLE=" + type(error).__name__, file=sys.stderr)
             if composed_registration is not None:
                 from .profiler_co_capture_evidence import link_co_capture
                 receipt_directory = attempt.parent/"profiler-links"/attempt.name
@@ -697,9 +715,15 @@ def main():
     mode.add_argument('--parallel-launch', action='store_true')
     mode.add_argument('--parallel-task', type=Path)
     args = p.parse_args()
-    if sha256(args.spec) != args.spec_sha256:
-        p.error("Concrete spec hash mismatch")
-    spec = json.loads(args.spec.read_text(encoding="utf-8"))
+    if args.spec.is_symlink() or not args.spec.is_file():
+        p.error("Concrete spec missing or linked")
+    try:
+        raw = args.spec.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != args.spec_sha256:
+            p.error("Concrete spec hash mismatch")
+        spec = strict_json(raw)
+    except (OSError, ValueError):
+        p.error("Concrete spec unreadable or ambiguous")
     validate_plan_version(spec)
     if args.setup_environment:
         from .setup_environment import prepare
@@ -708,7 +732,8 @@ def main():
         return 0
     if args.parallel_launch:
         from .parallel.runner import launch
-        return launch(spec, args.spec, args.resources, args.run_root, Path(sys.argv[0]).resolve())
+        return launch(spec, args.spec, args.resources, args.run_root, Path(sys.argv[0]).resolve(),
+                      spec_sha256=args.spec_sha256)
     if args.parallel_task:
         from .parallel.runner import task
         return task(spec, args.resources, args.run_root, args.parallel_task)

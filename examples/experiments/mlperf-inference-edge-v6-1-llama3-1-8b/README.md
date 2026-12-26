@@ -14,11 +14,45 @@ native log. The test uses 64 samples. The perf profile uses the full Edge
 QSL, the target in measure.conf and LoadGen validity requirements. This
 profile has no accuracy scorer and does not establish submission eligibility.
 
+The reporter reconciles one Offline query with monotone cumulative progress and
+the final sample count. Repeated informational messages are allowed. Conflicting
+or repeated settings or results invalidate the measurement. The short test
+retains LoadGen's verdict even when it is INVALID. The perf profile requires
+VALID, both minimums met and finite positive throughput.
+
+Use `exec_mode` to select the profile. A matching single `edge_mode` is
+accepted for compatibility. A conflicting value or a sweep of this derived
+variable is rejected before saving the experiment.
+
+| exec_mode | Configuration | Execution limit | Completed samples |
+| --- | --- | --- | --- |
+| test | user.conf | 1,800 s | 64 |
+| perf | measure.conf | 14,400 s | At least 5,000 with valid padding |
+
 Set SYSTEM to an absolute path, BACKEND to cuda or rocm, and MODE
 to test or perf. Use a new directory for each run. Start with test.
 The first setup can take substantially longer than measurement. It builds
 the pinned stack and LoadGen and verifies the model shards. Plan for large
 downloads and sufficient space.
+
+## Failed Offline inference
+
+The bundled MLCommons driver passes a failure handler to the Offline vLLM
+worker. The Python binding shipped with LoadGen 6.0.17 can block waiting for
+outstanding queries and exposes no cancellation entry point. An uncaught
+worker exception logs its traceback and terminates this dedicated driver with
+exit code 1. The reporter waits for that process and terminates any surviving
+members of the private driver process group on failure or cancellation.
+It retains the harness log and skips the performance report and completion
+marker. An incomplete batch gets no synthetic acknowledgements. A failed
+driver cannot safely call DestroySUT while the native call is still active.
+
+The successful path still issues one Offline query, batches 16 samples per
+generation, returns the real responses and releases SUT and QSL after LoadGen
+returns. This local adaptation changes failure handling and process isolation.
+The model, sampling parameters, measured interval and LoadGen settings are
+unchanged. CPU test doubles check control flow. They cannot establish GPU
+performance equivalence or official MLPerf compliance.
 
 ## Select a System
 
@@ -36,10 +70,10 @@ when the recipe digest changes, even if the chosen stack is unchanged.
 
 ## RCloud example
 
-Install with [install.sh](../../../install.sh) into a fresh prefix and activate it.
+Run `install.sh` from the repository root into a fresh prefix and activate it.
 The [RCloud Systems](../../rcloud/README.md) are registered automatically.
-Use a site deployment that admits the exact Edge recipe and the target stack.
-Set SITE_RUNTIME, WORKER and CACHE as described in the RCloud guide.
+Check that the installer reports x86_64 as a PRoot build target. The bundled
+profile covers this specific Edge recipe and stack.
 On a shared B300 node the System requests a single GPU.
 
 ```bash
@@ -47,8 +81,7 @@ SYSTEM="$PWD/system"
 BACKEND=cuda
 MODE=test
 benchpark system init --dest="$SYSTEM" rcloud.b300 \
-  container_platform=linux/amd64 gpu_passthrough=nvidia slurm_node_access=shared \
-  site_runtime="$SITE_RUNTIME" worker_python="$WORKER" image_cache="$CACHE" timeout=30
+  slurm_node_access=shared timeout=30
 ```
 
 For Apptainer, initialize a site GPU System with the corresponding accelerator,

@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-side composed capture binding, independent of native tools."""
-import json
 import re
 import subprocess
 import sys
 from pathlib import Path
-from .util import ValidationError, identity, sha256
+from .util import ValidationError, execution_environment, identity, sha256, strict_json
 from .planning import workload_identity
 from .profiler_interop import _file
 
@@ -31,15 +30,20 @@ def verify_composed_binding(spec, resources, *, verification_timeout=60):
     """Verify frozen bytes and rederive layout using the frozen implementation."""
 
     p = spec["profiler"]
-    if (set(p)!={"enabled","job_api_version","python",
+    if (not isinstance(p, dict) or set(p)!={"enabled","job_api_version","python",
                 "executable_id","co_capture"}
-            or p["enabled"] is not True or p["job_api_version"]!=2):
+            or p["enabled"] is not True or type(p["job_api_version"]) is not int
+            or p["job_api_version"]!=2):
         raise ValidationError("Invalid composed profiler contract")
+    from .contracts import executable_value
+    executable_value(p["python"], "Profiler image Python")
+    if spec.get("executables") != [p["executable_id"]]:
+        raise ValidationError("Selection target differs from owner executable")
     g = p["co_capture"]
     fields = {"schema_version","selection_resource","case_id",
               "workload_identity","template_index_sha256","index_sha256",
               "layout","layout_sha256","policy"}
-    if set(g)!=fields or type(g["schema_version"]) is not int or g["schema_version"]!=1:
+    if not isinstance(g, dict) or set(g)!=fields or type(g["schema_version"]) is not int or g["schema_version"]!=1:
         raise ValidationError("Invalid composed binding")
 
     wid = workload_identity(spec)
@@ -49,6 +53,8 @@ def verify_composed_binding(spec, resources, *, verification_timeout=60):
         if not isinstance(g[k],str) or not re.fullmatch(r"[0-9a-f]{64}",g[k]):
             raise ValidationError("Invalid composed identity")
     case = _identifier(g["case_id"])
+    if not isinstance(g["policy"], dict) or "primary_capture_id" not in g["policy"]:
+        raise ValidationError("Invalid co-capture Owner policy")
     primary = _identifier(g["policy"]["primary_capture_id"])
     prefix = f'profiler/selection/bound/{g["template_index_sha256"]}/{wid}'
     if g["selection_resource"]!=prefix:
@@ -75,11 +81,15 @@ def verify_composed_binding(spec, resources, *, verification_timeout=60):
     result = subprocess.run(
         [sys.executable,"-I","-S","-B","-c",_VERIFY_LAYOUT,
          str(worker),str(index.parent),g["index_sha256"],case,wid,primary],
-        capture_output=True,text=True,timeout=verification_timeout)
+        env=execution_environment(), capture_output=True,text=True,timeout=verification_timeout)
     if result.returncode:
         raise ValidationError("Frozen composed layout rejected: "+result.stderr[-2000:])
-    layout = json.loads(result.stdout)
-    if layout!=g["layout"] or identity(layout)!=g["layout_sha256"]:
+    try:
+        layout = strict_json(result.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid composed layout response") from exc
+    if (not isinstance(layout, dict) or identity(g["layout"]) != g["layout_sha256"]
+            or identity(layout) != g["layout_sha256"]):
         raise ValidationError("Frozen composed layout changed")
 
     validate_co_capture_policy(g["policy"],
@@ -95,7 +105,7 @@ def prepare_co_capture(spec, resources, attempt, image, benchmark_argv,
     """Prepare one composed launch; the Runtime remains the execution owner."""
     from .profiler_interop import (
         INNER_BUNDLE, INNER_ATTEMPT, Decoration,
-        _owner_bound_job, _gpu_capture_context, atomic_json)
+        _owner_bound_job, _gpu_capture_context, _validate_capture_launch, atomic_json)
 
     # Initial runtime admission boundary, not a Profile schema restriction.
     vendor = spec["runtime"]["gpu"]
@@ -106,6 +116,7 @@ def prepare_co_capture(spec, resources, attempt, image, benchmark_argv,
     if owner_binding is None:
         raise ValidationError("Composed execution requires Owner binding")
 
+    _validate_capture_launch(image, benchmark_argv)
     selection,layout = verify_composed_binding(spec,resources)
     p = spec["profiler"]
     g = p["co_capture"]

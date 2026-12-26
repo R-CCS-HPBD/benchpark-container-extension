@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Materialize verified managed OCI bytes, without consulting the source registry."""
-import json
 import hashlib
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-from ..image_store import verify_managed
+from ..image_store import DIGEST, read_json, verify_managed
 from ..util import ValidationError, atomic_json
 from .base import ImageRef
 
@@ -28,26 +26,33 @@ def _docker_runtime_cache_path(backend, verified):
 
     key = hashlib.sha256(material).hexdigest()
     directory = backend.cache / 'managed-docker-runtime-v1'
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise ValidationError("Invalid Docker runtime cache directory")
     directory.mkdir(parents=True, exist_ok=True)
-    return directory / (key + '.json')
+    path = directory / (key + ".json")
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.lstat().st_nlink != 1)):
+        raise ValidationError("Invalid Docker runtime cache mapping")
+    return path
 
 
 def _write_docker_runtime_cache(path, record):
-    temporary = path.with_name(
-        path.name + '.tmp-' + str(os.getpid())
-    )
-    try:
-        temporary.write_text(
-            json.dumps(
-                record,
-                sort_keys=True,
-                separators=(',', ':'),
-            ) + '\n'
-        )
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    atomic_json(path, record, replace=True)
+
+
+def _descriptor(info):
+    descriptor = info.get("Descriptor")
+    if descriptor is None:
+        return None
+    digest = descriptor.get("digest") if isinstance(descriptor, dict) else None
+    if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        raise ValidationError("Docker image inspect returned an invalid descriptor")
+    return digest
+
+
+def _check_layers(info, verified, label):
+    root = info.get("RootFS")
+    if not isinstance(root, dict) or root.get("Layers") != verified["config"]["rootfs"]["diff_ids"]:
+        raise ValidationError(label + " Docker layer identities differ from the saved OCI config")
 
 
 def restore_oci(backend, base, timeout):
@@ -67,13 +72,20 @@ def restore_oci(backend, base, timeout):
         'config_digest': verified['config_digest'],
     }
     backend.events.append(event)
+    try:
+        return _materialize(backend, base, timeout, event, verified)
+    except BaseException:
+        event["state"] = "failed"
+        raise
 
+
+def _materialize(backend, base, timeout, event, verified):
     cache_path = _docker_runtime_cache_path(backend, verified)
     cache_record = None
 
     if cache_path is not None and cache_path.is_file():
         try:
-            candidate = json.loads(cache_path.read_text())
+            candidate = read_json(cache_path)
         except (OSError, ValueError):
             candidate = None
 
@@ -88,42 +100,38 @@ def restore_oci(backend, base, timeout):
 
         if (
             isinstance(candidate, dict)
+            and type(candidate.get("schema_version")) is int
             and all(candidate.get(k) == v for k, v in expected.items())
             and isinstance(candidate.get('runtime_image_id'), str)
-            and candidate['runtime_image_id'].startswith('sha256:')
+            and DIGEST.fullmatch(candidate['runtime_image_id'])
+            and (candidate.get("runtime_descriptor_digest") is None or
+                 (isinstance(candidate["runtime_descriptor_digest"], str)
+                  and DIGEST.fullmatch(candidate["runtime_descriptor_digest"])))
         ):
             cache_record = candidate
         else:
-            cache_path.unlink(missing_ok=True)
+            # Replace stale or invalid data only after a successful verified restore.
             event['runtime_cache_invalid'] = True
 
     if cache_record is not None:
         runtime_id = cache_record['runtime_image_id']
 
-        try:
-            info = backend._object(
-                backend.cli() + ['image', 'inspect', runtime_id],
-                timeout,
-            )
-        except ValidationError as error:
-            # An image removed from the daemon is a normal stale-cache case.
-            # Other daemon/permission failures remain fatal.
-            if 'no such image' not in str(error).lower():
-                raise
-            cache_path.unlink(missing_ok=True)
-            event['runtime_cache_stale'] = True
+        info = backend._object(
+            backend.cli() + ["image", "inspect", runtime_id], timeout, allow_absent=True)
+        if info is None:
+            event["runtime_cache_stale"] = True
         else:
             if info.get('Id') != runtime_id:
                 raise ValidationError(
                     'Cached Docker runtime image ID changed unexpectedly'
                 )
 
-            if (
-                (info.get('RootFS') or {}).get('Layers', [])
-                != verified['config']['rootfs']['diff_ids']
-            ):
+            _check_layers(info, verified, "Cached")
+            descriptor_digest = _descriptor(info)
+            cached_descriptor = cache_record.get("runtime_descriptor_digest")
+            if cached_descriptor is not None and cached_descriptor != descriptor_digest:
                 raise ValidationError(
-                    'Cached Docker layer identities differ from the saved OCI config'
+                    'Cached Docker runtime descriptor changed unexpectedly'
                 )
 
             image = backend._validated_image(
@@ -131,21 +139,6 @@ def restore_oci(backend, base, timeout):
                 base,
                 base['managed']['stored_digest'],
             )
-
-            descriptor = info.get('Descriptor') or {}
-            descriptor_digest = descriptor.get('digest')
-            cached_descriptor = cache_record.get(
-                'runtime_descriptor_digest'
-            )
-
-            if (
-                cached_descriptor
-                and descriptor_digest
-                and cached_descriptor != descriptor_digest
-            ):
-                raise ValidationError(
-                    'Cached Docker runtime descriptor changed unexpectedly'
-                )
 
             event.update(
                 state='verified',
@@ -187,6 +180,7 @@ def restore_oci(backend, base, timeout):
 
     version = subprocess.run(
         [copier, '--version'],
+        env=backend.host_env(),
         capture_output=True,
         text=True,
         timeout=30,
@@ -301,22 +295,13 @@ def restore_oci(backend, base, timeout):
                     'Restored Docker image ID differs from docker load result'
                 )
 
-            if (
-                (info.get('RootFS') or {}).get('Layers', [])
-                != verified['config']['rootfs']['diff_ids']
-            ):
-                raise ValidationError(
-                    'Restored Docker layer identities differ from the saved OCI config'
-                )
-
+            _check_layers(info, verified, "Restored")
+            descriptor_digest = _descriptor(info)
             image = backend._validated_image(
                 info,
                 base,
                 base['managed']['stored_digest'],
             )
-
-            descriptor = info.get('Descriptor') or {}
-            descriptor_digest = descriptor.get('digest')
 
             event.update(
                 state='verified',

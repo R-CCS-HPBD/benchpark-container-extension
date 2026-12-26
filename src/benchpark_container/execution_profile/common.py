@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -54,23 +55,41 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict:
     return out
 
 
+def _finite(token: str) -> float:
+    number = float(token)
+    need(math.isfinite(number), "Nonfinite JSON")
+    return number
+
+
 def read_json(path: str | Path) -> dict:
+    return read_json_with_digest(path)[0]
+
+
+def read_json_with_digest(path: str | Path) -> tuple[dict, str]:
+    """Parse and fingerprint a single bounded snapshot, including whitespace."""
     path = Path(path)
     need(path.is_file(), "JSON missing: " + str(path))
     with path.open("rb") as f:
         raw = f.read(MAX_JSON + 1)
+    return parse_object(raw, str(path)), hashlib.sha256(raw).hexdigest()
+
+
+def parse_object(raw: bytes, label: str) -> dict:
+    """One representation rule for stored records and subprocess verdicts."""
     need(len(raw) <= MAX_JSON, "JSON exceeds size bound")
     try:
-        value = json.loads(raw, object_pairs_hook=_unique,
-                           parse_constant=lambda x: (_ for _ in ()).throw(ProfileError("Nonfinite JSON")))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ProfileError("Invalid JSON: " + str(path)) from exc
+        value = json.loads(raw, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite)
+    except ProfileError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise ProfileError("Invalid JSON: " + label) from exc
     need(type(value) is dict, "Top-level JSON must be an object")
     return value
 
 
 def sha_file(path: str | Path) -> str:
     path = Path(path)
+    need(path.is_file(), "Not a regular file: " + str(path))
     # Hash the opened file and reject replacement/change during the read.
     with path.open("rb") as f:
         before = os.fstat(f.fileno())

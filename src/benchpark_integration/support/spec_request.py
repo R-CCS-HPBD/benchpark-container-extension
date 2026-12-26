@@ -30,7 +30,8 @@ def concretize_request(context):
     if not routes or not routes <= set(variants) | required:
         raise ExtensionError("Spec routes must refer to explicit options or bound features")
     for feature in required:
-        if list(variants.get(feature, [])) != [True]:
+        requested = variants.get(feature)
+        if not isinstance(requested, list) or len(requested) != 1 or requested[0] is not True:
             raise ExtensionError("Qualified repository requires explicit +" + feature)
     # The original explicit request is the execution authority.  Repository
     # provenance must never synthesize a feature, even on a qualified name.

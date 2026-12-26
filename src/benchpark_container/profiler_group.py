@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-side group capture verification, without provider dependencies."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 from .util import ValidationError, identity
 from .profiler_interop import (
     Decoration, _file, _load, _inspect_capture, _capture_reference,
@@ -61,7 +62,7 @@ def verify_group_capture(attempt, child, spec, shared_environment):
         "execution_plane": "container-inner",
     }
 
-    if any(ctx.get(k) != v for k, v in fields.items()):
+    if any(identity(ctx.get(k)) != identity(v) for k, v in fields.items()):
         raise ValidationError("Group capture execution context mismatch")
 
     backend = spec["runtime"].get("gpu", "none")
@@ -70,7 +71,7 @@ def verify_group_capture(attempt, child, spec, shared_environment):
     if allocation is None:
         allocation = _gpu_capture_context(backend, None)
 
-    if any(ctx.get(k) != v for k, v in allocation.items()):
+    if any(identity(ctx.get(k)) != identity(v) for k, v in allocation.items()):
         raise ValidationError("Group capture allocation mismatch")
 
     output = attempt / "profiler" / capture
@@ -116,7 +117,7 @@ def verify_group_capture(attempt, child, spec, shared_environment):
     try:
         receipt = _file(attempt.parent, relative)
         payload = _link_record(attempt, attempt/"cer.json", decoration, ref)
-        if _load(receipt) != payload:
+        if identity(_load(receipt)) != identity(payload):
             raise ValidationError("Group Profiler link payload mismatch")
     except (ValidationError, OSError, ValueError) as exc:
         result.update(link_status="INVALID", link_error=str(exc))
@@ -126,11 +127,25 @@ def verify_group_capture(attempt, child, spec, shared_environment):
     return result, receipt
 
 
+def _receipt_path(detail):
+    """Check the reference made by the coordinator after file verification."""
+    ref = detail.get("receipt")
+    if (not isinstance(ref, dict) or set(ref) != {"path", "sha256", "bytes"}
+            or not isinstance(ref["path"], str) or not ref["path"] or "\x00" in ref["path"]
+            or type(ref["bytes"]) is not int or ref["bytes"] <= 0
+            or not isinstance(ref["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", ref["sha256"])):
+        return None
+    path = PurePosixPath(ref["path"])
+    if not path.parts or path.is_absolute() or ".." in path.parts or str(path) != ref["path"]:
+        return None
+    return ref["path"]
+
+
 def summarize_rank_captures(spec, members):
     """Aggregate exact selected capture coverage, not all task captures."""
     from .profiler_interop import capture_rank_selected, capture_selection_record
 
-    tasks = set(range(spec["parallel"]["tasks"]))
+    tasks = range(spec["parallel"]["tasks"])
     seen = set()
     selected = []
     coverage = True
@@ -140,7 +155,10 @@ def summarize_rank_captures(spec, members):
             coverage = False
             continue
         seen.add(rank)
-        detail = member.get("profiler_evidence") or {}
+        detail = member.get("profiler_evidence")
+        if not isinstance(detail, dict):
+            coverage = False
+            continue
         if capture_rank_selected(spec, rank):
             selected.append(detail)
             if detail.get("capture_status") != "VERIFIED":
@@ -149,30 +167,30 @@ def summarize_rank_captures(spec, members):
               or "accepted" not in detail
               or detail["accepted"] is not None
               or detail.get("link_status") != "NOT_APPLICABLE"
-              or detail.get("selection") != capture_selection_record(spec, rank)
+              or identity(detail.get("selection")) != identity(capture_selection_record(spec, rank))
               or "receipt" in detail or "capture" in detail):
             coverage = False
 
-    coverage = coverage and seen == tasks and bool(selected)
+    coverage = coverage and len(seen) == len(tasks) and bool(selected)
     links = [d.get("link_status") for d in selected]
     states = [d.get("workload_status") for d in selected]
 
+    receipts = [_receipt_path(d) for d in selected if d.get("link_status") == "VERIFIED"]
+    valid_receipts = None not in receipts and len(set(receipts)) == len(receipts)
     provenance = "INCOMPLETE"
     if "INVALID" in links:
         provenance = "INVALID"
-    elif coverage and all(
-            d.get("link_status") == "VERIFIED" and d.get("receipt")
-            for d in selected):
+    elif coverage and valid_receipts and len(receipts) == len(selected):
         provenance = "VERIFIED"
-    elif coverage and "PENDING" in links and all(
-            d.get("link_status") == "PENDING"
-            or (d.get("link_status") == "VERIFIED" and d.get("receipt"))
-            for d in selected):
+    elif coverage and valid_receipts and "PENDING" in links and all(
+            state in ("VERIFIED", "PENDING") for state in links):
         provenance = "PENDING"
 
     return {
         "profiler_validation": "verified" if coverage and all(
-            d.get("accepted") is True for d in selected) else "failed",
+            d.get("accepted") is True
+            and d.get("workload_status") == "COMPLETED"
+            and d.get("profiling_status") == "COLLECTED" for d in selected) else "failed",
         "profiler_provenance": provenance,
         "profiler_workload_status": (
             "FAILED" if "FAILED" in states

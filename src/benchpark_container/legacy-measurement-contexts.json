@@ -1,0 +1,18 @@
+{
+  "repos/ramble_applications/mlperf-inference-edge-v6-1-llama3-1-8b": {
+    "e442a329c28eb0b2e5544f984a10d6867478c07adf1907eb873bc1b111748aba": {
+      "required_context_vars": ["context"],
+      "name": "Offline",
+      "context_vars": {
+        "context": "Offline"
+      }
+    },
+    "228b89c54a18d727488fa2c5e5333283a64317f3b634383f4aa37ef1f075b8cd": {
+      "required_context_vars": ["context"],
+      "name": "Offline",
+      "context_vars": {
+        "context": "Offline"
+      }
+    }
+  }
+}

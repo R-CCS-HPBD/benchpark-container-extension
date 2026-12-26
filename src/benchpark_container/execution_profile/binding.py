@@ -8,26 +8,23 @@ import json
 import shlex
 from pathlib import Path
 
-from .common import (atomic_new, check_seal, identity, need, read_json, sealed,
-                     sha_file, strict)
+from .common import (absolute, atomic_new, check_seal, identity, need, read_json,
+                     read_json_with_digest, sealed, strict)
 from .model import validate_profile
-from .prepare import verify_receipt
+from .receipt import verify_receipt
 
 SESSION = "execution-profile-v1"
 COLLECTOR = "execution-profile"
 
 
-def reference(path: Path) -> dict:
-    path = Path(path).absolute()
-    return {"path": str(path), "sha256": sha_file(path)}
-
-
 def new_binding(profile_path: Path, policy_path: Path, receipt_path: Path, output: Path) -> dict:
-    profile, policy, receipt = map(read_json, (profile_path, policy_path, receipt_path))
-    verify_receipt(receipt, profile, policy)
-    data = sealed({"schema_version": 1, "mode": "validation",
-                   "profile": reference(profile_path), "policy": reference(policy_path),
-                   "receipt": reference(receipt_path)})
+    records, pins = {}, {}
+    for name, path in (("profile", profile_path), ("policy", policy_path), ("receipt", receipt_path)):
+        source = absolute(str(Path(path).absolute()))
+        records[name], digest = read_json_with_digest(source)
+        pins[name] = {"path": str(source), "sha256": digest}
+    verify_receipt(records["receipt"], records["profile"], records["policy"])
+    data = sealed({"schema_version": 1, "mode": "validation", **pins})
     atomic_new(output, data)
     return data
 
@@ -36,12 +33,14 @@ def load_binding(path: Path) -> tuple[dict, dict, dict]:
     binding = read_json(path)
     body = check_seal(binding)
     strict(body, {"schema_version", "mode", "profile", "policy", "receipt"}, "binding")
-    need(body["schema_version"] == 1 and body["mode"] == "validation", "Unsupported binding mode")
+    need(type(body["schema_version"]) is int and body["schema_version"] == 1 and
+         body["mode"] == "validation", "Unsupported binding mode")
     records = []
     for key in ("profile", "policy", "receipt"):
         ref = strict(body[key], {"path", "sha256"}, "binding reference")
-        need(sha_file(ref["path"]) == ref["sha256"], "Binding reference changed: " + key)
-        records.append(read_json(ref["path"]))
+        record, digest = read_json_with_digest(absolute(ref["path"]))
+        need(digest == ref["sha256"], "Binding reference changed: " + key)
+        records.append(record)
     profile, policy, receipt = records
     verify_receipt(receipt, profile, policy)
     return profile, policy, receipt
@@ -120,13 +119,17 @@ def bind_plan(spec: dict, profile: dict, policy: dict, receipt: dict, *, identit
     need(actual == expected["digest"], "Container digest mismatch")
     overlay = base.get("overlay")
     if expected["overlay_sha256"] is None:
-        need(not overlay, "Unexpected Overlay")
+        need("overlay" not in base, "Unexpected Overlay")
     else:
         need(type(overlay) is dict and overlay.get("sha256") == expected["overlay_sha256"]
              and overlay.get("format") == "squashfs" and overlay.get("readonly") is True,
              "SquashFS binding mismatch")
     snapshot = base.get("environment_snapshot")
-    need((snapshot or {}).get("snapshot_sha256") == expected["snapshot_sha256"], "Container snapshot mismatch")
+    if expected["snapshot_sha256"] is None:
+        need(snapshot is None, "Container snapshot mismatch")
+    else:
+        need(type(snapshot) is dict and snapshot.get("snapshot_sha256") == expected["snapshot_sha256"],
+             "Container snapshot mismatch")
     for wanted in profile["required_binds"]:
         matches = [a for a in out.get("artifacts", []) if a.get("target") == wanted["target"]]
         need(len(matches) == 1, "Declare the approved host bind through existing Experiment artifacts")

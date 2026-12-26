@@ -46,13 +46,8 @@ def _fixed_files(root, declared):
 
 
 def _yaml(root, rel):
-    from .config import load_yaml
-    path = _file(root, rel)
-    before = sha256(path)
-    value = load_yaml(path)
-    if sha256(path) != before:
-        raise ValidationError('Definition changed during resolution: ' + rel)
-    return value, before
+    from .config import load_yaml_with_digest
+    return load_yaml_with_digest(_file(root, rel))
 
 
 def _filename(value):
@@ -68,7 +63,8 @@ def _select_versions(components, policy, variants):
     from packaging.version import Version
     from ..image_selection import choice
 
-    if not isinstance(components, dict) or not components or not isinstance(policy, dict):
+    if (not isinstance(components, dict) or not components or not isinstance(policy, dict)
+            or not all(isinstance(k, str) for k in components)):
         raise ValidationError("Invalid Stack component declarations")
     if set(policy) - set(components):
         raise ValidationError("Benchmark requires a component absent from this build method")
@@ -79,9 +75,24 @@ def _select_versions(components, policy, variants):
         rule = policy.get(name, {})
         strict(rule, ("requires", "recommends"), "Benchmark component " + name)
         required = rule.get("requires", "")
-        constraint = SpecifierSet(required)
         recommended = rule.get("recommends")
         explicit = choice(variants, name + "_version")
+        # Invalid unused defaults must not reappear when a user override is removed.
+        try:
+            if not isinstance(required, str):
+                raise ValueError
+            constraint = SpecifierSet(required)
+            versions = [default]
+            if "recommends" in rule:
+                versions.append(recommended)
+            if explicit != "default":
+                versions.append(explicit)
+            for version in versions:
+                if not isinstance(version, str) or not version or version.strip() != version:
+                    raise ValueError
+                Version(version)
+        except ValueError as err:
+            raise ValidationError("Invalid Stack component version or constraint: " + name) from err
         candidates = [(explicit, "user")] if explicit != "default" else [
             (recommended, "benchmark"), (default, "stack")]
         selected = next(((v, origin) for v, origin in candidates if v and
@@ -215,6 +226,9 @@ def resolve_recipe(request, root, system, runtime, variants):
     if any(not f.startswith(STACK_DIR) for f in files):
         raise ValidationError('Software Stack build assets must stay in the definition Catalog')
     declaration = deepcopy(stack['image_build'])
+    if schema in (2, 3):
+        from ..image_build import validate_build_environment
+        validate_build_environment(declaration.get("environment", {}))
     if schema == 3:
         import json
         expected = {k: v["selected"] for k, v in selections.items()}

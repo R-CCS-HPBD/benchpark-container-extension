@@ -21,6 +21,11 @@ class MlperfInferenceEdgeV61Llama318b(Experiment, ProgrammingModel(ProgrammingMo
         mode = self.spec.variants["exec_mode"][0]
         if mode not in ("test", "perf") or self.spec.variants["measurement"][0] != "PerformanceOnly":
             raise ValueError("Edge Offline supports test and perf in PerformanceOnly")
+        # Core applies variable overrides after compute_applications_section.
+        # Only exec_mode selects the baked configuration, deadline and count.
+        override = self.spec.variable_overrides.get("edge_mode")
+        if override is not None and tuple(override) != (mode,):
+            raise ValueError(f"edge_mode must match the single exec_mode={mode} selection")
         return mode
 
     def get_extension_settings(self):
@@ -63,6 +68,7 @@ class MlperfInferenceEdgeV61Llama318b(Experiment, ProgrammingModel(ProgrammingMo
                               "target": "/bench/edge/" + filename})
         return {"container": {
             "schema_version": 3, "benchmark_recipe": "resources/container/recipes/offline-source.yaml",
+            "gpu_count": 1,
             "executables": ["offline"], "variables": ["edge_mode"], "artifacts": artifacts,
             "setup_scripts": scripts,
             "setup": {"offline": False, "timeout_seconds": 21600},
@@ -78,7 +84,8 @@ class MlperfInferenceEdgeV61Llama318b(Experiment, ProgrammingModel(ProgrammingMo
                            ("benchmark_version", "6.1"), ("benchmark_workload", "llama3-1-8b"),
                            ("scenario", "Offline")):
             self.add_experiment_variable(key, value, named=True)
-        for key in ("n_nodes", "n_ranks", "processes_per_node", "n_threads_per_proc"):
+        for key in ("n_nodes", "n_ranks", "processes_per_node", "n_threads_per_proc",
+                    "n_accelerators", "accelerators_per_node"):
             self.add_experiment_variable(key, 1, named=False)
         self.set_required_variables(n_resources="{n_ranks}", process_problem_size="1", total_problem_size="1")
 

@@ -5,7 +5,7 @@ Native options are sent back to the UNCHANGED native concretizer. Extension
 options are validated here and attached after native concretization. This avoids
 patching each pass of the native schema algorithm or mutating class registries.
 """
-from pathlib import Path
+import math
 from benchpark_integration.discovery import entries, load_unique, NAME
 from benchpark_integration.api import (ExtensionDescriptor, OptionSpec, ExtensionError,
     PreparerDescriptor, PreparationContext, PreparationResult, plain)
@@ -19,15 +19,20 @@ def _validate(option, values):
     if not isinstance(values, (tuple, list)) or not values or (not option['multi'] and len(values) != 1):
         raise ExtensionError('Invalid number of values for extension option: ' + option['name'])
     for value in values:
-        if option['kind'] == 'boolean':
-            valid = type(value) is bool
-        else:
-            typ = {'string': str, 'integer': int, 'float': float}[option['kind']]
-            try:
-                typ(value)
+        kind = option["kind"]
+        try:
+            if kind == "boolean":
+                valid = type(value) is bool
+            elif kind == "integer":
+                valid = type(value) in (str, int)
+                if valid:
+                    int(value)
+            elif kind == "float":
+                valid = type(value) in (str, int, float) and math.isfinite(float(value))
+            else:
                 valid = type(value) in (str, int, float)
-            except (ValueError, TypeError):
-                valid = False
+        except (ValueError, TypeError, OverflowError):
+            valid = False
         if not valid or (option['choices'] and value not in option['choices']):
             raise ExtensionError('Invalid value for extension option: ' + option['name'])
     return list(values)

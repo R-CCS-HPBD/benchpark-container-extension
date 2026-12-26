@@ -13,18 +13,29 @@ BACKENDS = {
 }
 
 
+def external_registration(name, providers):
+    """Check all descriptors without importing or executing external code."""
+    from ..providers import validate_descriptors
+    validate_descriptors(providers)
+    selected = None
+    for entry in providers:
+        if entry['kind'] != 'runtime':
+            continue
+        if entry['name'] in BACKENDS:
+            raise ValidationError('External provider shadows built-in runtime: ' + entry['name'])
+        if entry['name'] == name:
+            selected = entry
+    if selected is None and (not isinstance(name, str) or name not in BACKENDS):
+        raise ValidationError("Unknown container runtime: " + repr(name))
+    return selected
+
+
 def backend_class(name, providers=()):
-    from ..providers import validate_descriptors, load_provider
-    validate_descriptors(list(providers))
-    selected = [d for d in providers if d['kind'] == 'runtime' and d['name'] == name]
-    if selected and name in BACKENDS:
-        raise ValidationError('External provider shadows built-in runtime: ' + name)
-    try:
-        cls = load_provider(selected[0]) if selected else BACKENDS[name]
-    except (KeyError, TypeError) as error:
-        raise ValidationError("Unknown container runtime: " + repr(name)) from error
+    from ..providers import load_provider
+    selected = external_registration(name, list(providers) if isinstance(providers, tuple) else providers)
+    cls = load_provider(selected) if selected is not None else BACKENDS[name]
     if (not isinstance(cls, type) or not issubclass(cls, RuntimeBackend)
-            or cls.name != name or cls.api_version != API_VERSION):
+            or cls.name != name or type(cls.api_version) is not int or cls.api_version != API_VERSION):
         raise ValidationError("Incompatible runtime backend registration: " + str(name))
     return cls
 

@@ -6,6 +6,7 @@ installation. New benchmark directories are not part of this wheel and require
 no reinstallation. No Benchpark configuration is written.
 """
 import argparse
+import ast
 import base64
 import csv
 import hashlib
@@ -29,7 +30,7 @@ from .source_repository import capture_source, read_index
 
 
 def distribution_name(name):
-    if not PROVIDER_NAME.fullmatch(name):
+    if not isinstance(name, str) or not PROVIDER_NAME.fullmatch(name):
         raise ExtensionError('Use a lowercase repository name starting with a letter')
     return 'benchpark-repository-' + name.replace('_', '-')
 
@@ -108,33 +109,67 @@ def _locator_wheel(name, output, locator):
     wheel = output / (dist + '-1.0-py3-none-any.whl')
     # A wheel RECORD binds all installation payloads. Deterministic timestamps
     # avoid injecting a build-time change into an unchanged locator.
-    with zipfile.ZipFile(wheel, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', compression=zipfile.ZIP_DEFLATED) as z:
         for filename, data in sorted(files.items()):
             member = zipfile.ZipInfo(filename, date_time=(1980, 1, 1, 0, 0, 0))
             member.external_attr = (0o100644 << 16)
             member.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(member, data)
+    payload = buffer.getvalue()
+    try:
+        with wheel.open("xb") as stream:
+            stream.write(payload)
+    except FileExistsError as exc:
+        if (wheel.is_symlink() or not wheel.is_file() or wheel.stat().st_size != len(payload)
+                or wheel.read_bytes() != payload):
+            raise ExtensionError("Refusing to replace existing locator: " + str(wheel)) from exc
     return wheel
 
 
+def _module(checkout, filename):
+    path = checkout / "lib/benchpark" / filename
+    if path.is_symlink() or not path.is_file():
+        raise ExtensionError("Repository discovery port missing: " + str(path))
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as exc:
+        raise ExtensionError("Invalid discovery port: " + str(path)) from exc
+
+
+def _defines(tree, name):
+    return any(isinstance(node, ast.FunctionDef) and node.name == name for node in tree.body)
+
+
+def _calls(tree, name):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == name]
+
+
 def verify_seam(checkout):
-    """Check the specific read-time port, not mere plugins.py existence."""
+    """Check the installed repository port structure without importing Core."""
     checkout = Path(checkout).resolve()
-    files = {'lib/benchpark/plugins.py': ('def repository_config(',),
-             'lib/benchpark/config.py': ('plugins.repository_config(',),
-             'lib/benchpark/accounting.py': ('plugins.repository_entries(', 'def _repository_accounting('),
-             'lib/benchpark/cmd/list.py': ('plugins.repository_list_groups(', 'def _print_repository_additions(')}
-    for rel, anchor in files.items():
-        p = checkout / rel
-        if not p.is_file() or p.is_symlink() or not any(token in p.read_text(encoding='utf-8') for token in anchor):
-            raise ExtensionError('Repository discovery port missing: ' + str(p) + '; run updated 02 first')
-    accounting = (checkout / 'lib/benchpark/accounting.py').read_text()
-    listing = (checkout / 'lib/benchpark/cmd/list.py').read_text()
-    additive = 'def _repository_accounting(' in accounting
-    if additive != ('def _print_repository_additions(' in listing):
-        raise ExtensionError('Mixed legacy/additive discovery ports; use a clean patched checkout')
-    if additive and 'def repository_accounting(' not in (checkout / 'lib/benchpark/plugins.py').read_text():
-        raise ExtensionError('Additive accounting loader port missing')
+    loader = _module(checkout, "plugins.py")
+    config = _module(checkout, "config.py")
+    accounting = _module(checkout, "accounting.py")
+    listing = _module(checkout, "cmd/list.py")
+    if not _defines(loader, "repository_config") or not _calls(config, "plugins.repository_config"):
+        raise ExtensionError("Repository discovery configuration port missing")
+    additive = _defines(accounting, "_repository_accounting")
+    if additive != _defines(listing, "_print_repository_additions"):
+        raise ExtensionError("Mixed legacy/additive discovery ports; use a clean patched checkout")
+    if additive:
+        if not _defines(loader, "repository_accounting"):
+            raise ExtensionError("Additive accounting loader port missing")
+        kinds = [n.args[0].value for n in _calls(listing, "_print_repository_additions")
+                 if n.args and isinstance(n.args[0], ast.Constant)]
+        if (not _calls(accounting, "plugins.repository_accounting")
+                or not _calls(listing, "_repository_accounting")
+                or sorted(kinds) != ["benchmarks", "experiments", "modifiers", "systems"]):
+            raise ExtensionError("Incomplete additive accounting or list port")
+    elif (not _calls(accounting, "plugins.repository_entries")
+          or not _calls(listing, "plugins.repository_list_groups")
+          or not _defines(loader, "repository_entries") or not _defines(loader, "repository_list_groups")):
+        raise ExtensionError("Repository discovery legacy port missing")
     # Old no-C state is not removed automatically: it may contain site edits.
     for directory in (checkout / 'user-config', checkout.parent / 'benchpark-config'):
         if (directory / 'benchmark-sources.json').exists():
@@ -143,13 +178,23 @@ def verify_seam(checkout):
 
 
 def connect(root, name, checkout=None, refresh=False, replace_root=False,
-            display_name=None, features=()):
+            display_name=None, features=None):
+    distribution_name(name)
     root = Path(root).expanduser().resolve()
-    features = normalize_features(features)
     if checkout is not None:
         verify_seam(checkout)
-    requested_display = display_name.strip() if isinstance(display_name, str) and display_name.strip() else name
     existing = installed_providers().get(name)
+    # The name identifies the provider, including when its old checkout has
+    # gone away. The replacement root supplies a new baseline, not new defaults.
+    if existing is not None:
+        if isinstance(existing, SystemRepositoryProvider):
+            raise ExtensionError("Provider name belongs to a System locator: " + name)
+        if features is None:
+            features = getattr(existing, "features", ())
+        if display_name is None:
+            display_name = getattr(existing, "display_name", name)
+    features = normalize_features(features)
+    requested_display = display_name.strip() if isinstance(display_name, str) and display_name.strip() else name
     metadata_updated = False
     baseline_refreshed = bool(refresh)
     snapshots = None
@@ -217,7 +262,7 @@ def main():
     p.add_argument(
         '--feature',
         action='append',
-        default=[],
+        default=None,
         help='Feature required to select this repository, e.g. container',
     )
     p.add_argument('--benchpark-root', type=Path)

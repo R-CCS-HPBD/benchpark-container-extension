@@ -51,6 +51,7 @@ def _verify_files():
     for item in receipt["inputs"] + receipt["outputs"]:
         path = Path(item["path"])
         _need(str(path.resolve()) == item["realpath"], "Host dependency link target differs: " + item["id"])
+        _need(path.is_file(), "Not a regular file: " + item["id"])
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             _need(stat.S_ISREG(before.st_mode) and not before.st_mode & 0o022,
@@ -62,12 +63,13 @@ def _verify_files():
         fields = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
         _need(fields(before) == fields(after) == fields(path.stat()), "Dependency changed during verification")
         _need(h.hexdigest() == item["sha256"], "Host dependency digest differs: " + item["id"])
+        _need(after.st_size == item["bytes"], "Host dependency byte count differs: " + item["id"])
         if item["executable"]:
             _need(os.access(path, os.X_OK), "Host dependency not executable")
 
 
 def _verify_plan(plan):
-    _need(plan == _DATA["parallel"], "Execution Profile parallel contract differs")
+    _need(_identity(plan) == _identity(_DATA["parallel"]), "Execution Profile parallel contract differs")
     _need(_DATA["profile"]["runtime"]["container_owner"] == "backend", "Site-owned adapter is unsupported")
     _need(_DATA["profile"]["qualification"]["mode"] == "validation", "P0 is validation-only")
     _verify_files()

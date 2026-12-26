@@ -7,7 +7,7 @@ It stages hash-pinned inputs, calls the selected backend's build port, and
 hands the resulting image to the existing setup lifecycle.
 """
 import copy
-import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -19,9 +19,10 @@ import tempfile
 import time
 import uuid
 
-from .contracts import container_tools
+from .artifacts import _tree_paths, owned_tree_paths
+from .contracts import container_tools, executable_value
 from .resource_acquisition import validate_source, acquire, resource_lock, valid_hash, _relative
-from .util import ValidationError, atomic_json, check_no_secrets, identity, inside, sha256, strict
+from .util import ValidationError, atomic_json, check_no_secrets, identity, inside, sha256, strict, strict_json, publish_validated_directory
 
 FORMAT = "sif-definition-v1"
 
@@ -46,6 +47,7 @@ def _check_commands(commands):
                 or any(not isinstance(s, str) or any(c in s for c in "\x00\r\n") for s in argv)
                 or not argv[0].startswith("/")):
             raise ValidationError("Build checks require absolute container executable argv")
+        executable_value(argv[0], "Build check executable")
     return commands
 
 
@@ -57,10 +59,12 @@ def freeze_build(declaration, source_root, runtime, system_environment=None):
     if type(declaration["schema_version"]) is not int or declaration["schema_version"] != 1:
         raise ValidationError("Unsupported image_build schema")
     scripts = declaration["scripts"]
-    if not isinstance(scripts, list) or not scripts or len(set(scripts)) != len(scripts):
+    if (not isinstance(scripts, list) or not scripts or not all(isinstance(v, str) for v in scripts)
+            or len(set(scripts)) != len(scripts)):
         raise ValidationError("image_build.scripts must be nonempty and unique")
     files = declaration.get("files", [])
-    if not isinstance(files, list) or len(set(files)) != len(files):
+    if (not isinstance(files, list) or not all(isinstance(v, str) for v in files)
+            or len(set(files)) != len(files)):
         raise ValidationError("image_build.files must be a unique list")
     for script in scripts:
         if not isinstance(script, str) or Path(script).suffix not in (".sh", ".bash"):
@@ -68,22 +72,23 @@ def freeze_build(declaration, source_root, runtime, system_environment=None):
     resources, frozen_files = {}, {}
     for rel in sorted(set(files) | set(scripts)):
         _relative(rel)
-        source = inside(source_root, rel, must_exist=True)
-        if source.is_symlink() or not source.is_file():
+        source = inside(source_root, rel)
+        if source.resolve() != source or not source.is_file():
             raise ValidationError("Build context must contain regular files only: " + rel)
         if source.stat().st_size > 2 * 1024 * 1024:
             raise ValidationError("Large build inputs must use hash-pinned acquire declarations")
         # All context files are reviewable text. Binary wheels/sources are
         # acquired using the same verified input store as model/data resources.
         try:
-            check_no_secrets(source.read_text(encoding="utf-8"))
+            raw = source.read_bytes()
+            check_no_secrets(raw.decode("utf-8"))
         except UnicodeError as exc:
             raise ValidationError("Build context must be UTF-8 text") from exc
         target = "inputs/" + rel
         resources[target] = source
-        frozen_files[rel] = {"resource": target, "sha256": sha256(source)}
+        frozen_files[rel] = {"resource": target, "sha256": hashlib.sha256(raw).hexdigest()}
     env = validate_build_environment(declaration.get("environment", {}))
-    system_env = validate_build_environment(system_environment or {})
+    system_env = validate_build_environment({} if system_environment is None else system_environment)
     conflicts = {k for k in env.keys() & system_env.keys() if env[k] != system_env[k]}
     if conflicts:
         raise ValidationError("System/App build environment conflict: " + ",".join(sorted(conflicts)))
@@ -96,7 +101,7 @@ def freeze_build(declaration, source_root, runtime, system_environment=None):
               "fakeroot": declaration["fakeroot"]}
     if "resolve_script" in declaration:
         result["resolve_script"] = declaration["resolve_script"]
-    validate_frozen_build(result, {k: sha256(v) for k, v in resources.items()}, runtime)
+    validate_frozen_build(result, {v["resource"]: v["sha256"] for v in frozen_files.values()}, runtime)
     return result, resources
 
 
@@ -120,10 +125,13 @@ def validate_frozen_build(build, resources, runtime):
         raise ValidationError("Frozen build context is empty")
     for rel, item in build["files"].items():
         _relative(rel)
+        if any(str(parent) in build["files"] for parent in Path(rel).parents):
+            raise ValidationError("Build context paths overlap")
         strict(item, ("resource", "sha256"), "build file", ("resource", "sha256"))
         if item["resource"] != "inputs/" + rel or resources.get(item["resource"]) != valid_hash(item["sha256"]):
             raise ValidationError("Build file is not bound to the staged source closure")
     if (not isinstance(build["scripts"], list) or not build["scripts"]
+            or any(not isinstance(v, str) or Path(v).suffix not in (".sh", ".bash") for v in build["scripts"])
             or len(set(build["scripts"])) != len(build["scripts"])
             or not set(build["scripts"]) <= set(build["files"])):
         raise ValidationError("Build scripts are not in the fixed context")
@@ -133,10 +141,10 @@ def validate_frozen_build(build, resources, runtime):
             raise ValidationError("Package resolution script must be a frozen build file")
     if not isinstance(build["inputs"], dict):
         raise ValidationError("Build inputs must be named acquire declarations")
-    names = sorted(build["inputs"])
-    for name, source in build["inputs"].items():
+    for name in build["inputs"]:
         _relative(name)
-        if any(other != name and other.startswith(name + "/") for other in names):
+    for name, source in build["inputs"].items():
+        if any(str(parent) in build["inputs"] for parent in Path(name).parents):
             raise ValidationError("Overlapping build input names")
         validate_source(source)
     check_no_secrets(build)
@@ -163,9 +171,8 @@ def run_logged(argv, log, timeout, env, *, cwd=None):
                     pass
                 process.wait()
             raise
-    if cwd is not None:
-        from .backends.session import require_group_exit
-        require_group_exit(process)
+    from .backends.session import require_group_exit
+    require_group_exit(process)
     if rc:
         raise ValidationError("Setup subprocess failed (exit %s); log: %s" % (rc, log))
 
@@ -207,27 +214,49 @@ def render_definition(base_path, build, context, inputs, shell, *, private_tmp=F
     return "\n".join(text) + "\n"
 
 
+def _cache_files(directory):
+    paths = {}
+    for path in _tree_paths(directory):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValidationError("Unexpected link or special file in build cache")
+        if path.is_file():
+            paths[path.relative_to(directory).as_posix()] = path
+    return paths
+
+
 def _validate_cache(directory, request):
     directory = Path(directory)
-    if directory.is_symlink() or not directory.is_dir():
+    if directory.resolve() != directory or not directory.is_dir():
         raise ValidationError("Invalid build cache directory")
     path = directory / "record.json"
     if path.is_symlink() or not path.is_file():
         raise ValidationError("Build cache has no record")
-    record = json.loads(path.read_text(encoding="utf-8"))
+    record = strict_json(path.read_bytes())
+    if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
+        raise ValidationError("Invalid build cache record")
     body = dict(record)
     digest = body.pop("record_sha256", None)
-    if (record.get("schema_version") != 1 or record.get("state") != "BUILT"
-            or record.get("request") != request or record.get("key") != identity(request)
+    if (type(record.get("schema_version")) is not int or record.get("schema_version") != 1
+            or record.get("state") != "BUILT" or identity(record.get("request")) != identity(request)
+            or record.get("key") != identity(request)
             or digest != identity(body)):
         raise ValidationError("Build cache record identity mismatch")
     if "base_oci_identity" in request:
         observed = record.get("base_image_identity", "")
         if not isinstance(observed, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", observed):
             raise ValidationError("Stack build record has no verified input SIF identity")
-    for rel, expected in record["files"].items():
-        file = inside(directory, rel, must_exist=True)
-        if file.is_symlink() or not file.is_file() or sha256(file) != expected:
+    files = record["files"]
+    expected = {"image.def", "image.sif", "build.log", "image-info.log"}
+    if not expected <= files.keys():
+        raise ValidationError("Build cache lacks construction evidence")
+    for name, item in request["build"]["files"].items():
+        if files.get("context/" + name) != item["sha256"]:
+            raise ValidationError("Build cache context differs from the fixed recipe")
+    paths = _cache_files(directory)
+    if set(paths) != set(files) | {"record.json"} or "record.json" in files:
+        raise ValidationError("Build cache inventory changed")
+    for rel, digest in files.items():
+        if sha256(paths[rel]) != digest:
             raise ValidationError("Build cache content changed: " + rel)
     if "validation_contract" in request:
         required = {"build-argv.json", "test-argv.json", "test-result.json", "test.log", "image-info.log"}
@@ -236,8 +265,8 @@ def _validate_cache(directory, request):
                          "observed/environment.tsv", "observed/namespaces.tsv", "release.json"))
         if record.get("validation") != request["validation_contract"] or not required <= record["files"].keys():
             raise ValidationError("Build cache lacks isolated candidate test evidence")
-        result = json.loads((directory / "test-result.json").read_text())
-        if result != {"exit_code": 0, "sif_sha256": record["output_sha256"], "cleanup": "removed"}:
+        result = strict_json((directory / "test-result.json").read_bytes())
+        if identity(result) != identity({"exit_code": 0, "sif_sha256": record["output_sha256"], "cleanup": "removed"}):
             raise ValidationError("Invalid isolated candidate test result")
     if record["files"].get("image.sif") != record["output_sha256"]:
         raise ValidationError("Build cache output identity mismatch")
@@ -255,7 +284,11 @@ def _retain(directory, record, evidence):
         target = inside(evidence, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+        if sha256(target) != record["files"][rel]:
+            raise ValidationError("Build cache evidence changed during retention")
     shutil.copyfile(Path(directory) / "record.json", evidence / "record.json")
+    if identity(strict_json((evidence / "record.json").read_bytes())) != identity(record):
+        raise ValidationError("Build cache record changed during retention")
 
 
 def _plain_sif(base_image):
@@ -271,7 +304,6 @@ def build_base_request(base, build):
 
 def _resolved_inputs(rows, declared, *, allow_empty=False):
     """Accept only immutable public locators; never persist raw solver output."""
-    from urllib.parse import urlsplit
     if not isinstance(rows, list) or (not rows and not allow_empty):
         raise ValidationError("Package solver produced no distribution records")
     inputs, packages = dict(declared), {}
@@ -287,7 +319,7 @@ def _resolved_inputs(rows, declared, *, allow_empty=False):
             if not isinstance(item[field], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_:~-]*", item[field]):
                 raise ValidationError("Invalid resolved distribution " + field)
         url = item["url"]
-        if not isinstance(url, str) or urlsplit(url).query or urlsplit(url).fragment:
+        if not isinstance(url, str) or "?" in url or "#" in url:
             raise ValidationError("Resolution requires a public stable distribution URL")
         source = {"type": "https", "url": url, "sha256": item["sha256"]}
         validate_source(source)
@@ -297,7 +329,7 @@ def _resolved_inputs(rows, declared, *, allow_empty=False):
 
 
 def _resolve_build_inputs(build, spec, resources, rt, image, evidence, timeout):
-    from .backends.session import open_session
+    from .backends.session import completed_session, open_session
     if any(not m["readonly"] for m in rt.settings["backend_options"].get("site_mounts", ())):
         raise ValidationError("Package resolution requires read-only site mounts")
     rel = build["resolve_script"]
@@ -324,12 +356,11 @@ def _resolve_build_inputs(build, spec, resources, rt, image, evidence, timeout):
             if result.returncode:
                 raise ValidationError("Package resolution failed, exit " + str(result.returncode))
             try:
-                rows = json.loads(result.stdout)
+                rows = strict_json(result.stdout)
             except (UnicodeError, ValueError):
                 raise ValidationError("Package solver did not return a distribution list") from None
             resolved = _resolved_inputs(rows, build["inputs"], allow_empty=True)
-    shutdown = json.loads((evidence / "session/shutdown.json").read_text())
-    if shutdown["exit_code"] or shutdown["mode"] != "END" or shutdown["cleanup_error"]:
+    if not completed_session(evidence / "session/shutdown.json"):
         raise ValidationError("Package resolution session was not released")
     return resolved
 
@@ -391,6 +422,8 @@ def ensure_image(spec, resources, rt, base_image, evidence, timeout, *, store_ro
     key = identity(request)
     store = Path(store_root) if store_root is not None else Path(rt.cache) / "bpce-image-builds-v1"
     final = store / "objects" / key
+    if store.resolve() != store or final.parent.is_symlink():
+        raise ValidationError("Linked build cache path")
     with resource_lock(store / "locks" / (key + ".lock"), timeout):
         if final.exists() or final.is_symlink():
             record = _validate_cache(final, request)
@@ -413,6 +446,8 @@ def ensure_image(spec, resources, rt, base_image, evidence, timeout, *, store_ro
                     dest = inside(work / "context", rel)
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src, dest)
+                    if sha256(dest) != item["sha256"]:
+                        raise ValidationError("Build input context changed during staging: " + rel)
                     context[rel] = dest
                 inputs = {name: acquire(source, Path(rt.cache) / "bpce-inputs-v1", timeout=timeout)
                           for name, source in build["inputs"].items()}
@@ -437,7 +472,7 @@ def ensure_image(spec, resources, rt, base_image, evidence, timeout, *, store_ro
                     "identity": base_image.identity, "details": dict(base_image.details)}, timeout)
                 for source in build["inputs"].values():
                     acquire(source, Path(rt.cache) / "bpce-inputs-v1", offline=True, timeout=timeout)
-                files = {p.relative_to(work).as_posix(): sha256(p) for p in sorted(work.rglob("*")) if p.is_file()}
+                files = {name: sha256(p) for name, p in _cache_files(work).items()}
                 record = {"schema_version": 1, "state": "BUILT", "key": key, "request": request,
                           "command": argv, "duration_seconds": time.monotonic() - start,
                           "output_sha256": files["image.sif"], "files": files,
@@ -448,17 +483,13 @@ def ensure_image(spec, resources, rt, base_image, evidence, timeout, *, store_ro
                     record["base_image_identity"] = base_image.identity
                 record["record_sha256"] = identity(record)
                 atomic_json(work / "record.json", record)
-                for path in sorted(work.rglob("*"), reverse=True):
+                for path in owned_tree_paths(work):
                     if path.is_symlink():
                         raise ValidationError("Symlink in build cache")
                     path.chmod(0o555 if path.is_dir() else 0o444)
                 work.chmod(0o555)
-                if separate_test:
-                    record = _validate_cache(work, request)
-                    from .util import publish_validated_directory
-                    publish_validated_directory(work, final, store, "record.json")
-                else:
-                    os.rename(work, final)
+                record = _validate_cache(work, request)
+                publish_validated_directory(work, final, store, "record.json")
             except BaseException as exc:
                 if work.exists():
                     work.chmod(0o700)
@@ -466,8 +497,6 @@ def ensure_image(spec, resources, rt, base_image, evidence, timeout, *, store_ro
                                 "error_type": type(exc).__name__, "error": str(exc)})
                     os.rename(work, store / ("failed-" + key[:12] + "-" + uuid.uuid4().hex))
                 raise
-            if not separate_test:
-                record = _validate_cache(final, request)
     _retain(final, record, Path(evidence))
     execution_base = {"kind": "sif", "source": str(final / "image.sif"),
                       "uri": (final / "image.sif").as_uri(), "sif_sha256": record["output_sha256"],
