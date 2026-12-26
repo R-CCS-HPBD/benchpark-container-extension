@@ -5,11 +5,26 @@ No Core imports, config writes, snapshots of live classes or monkey patches.
 System inspection is via two explicitly supplied read-only callbacks. These
 callbacks return only variant values and programming-model names.
 """
+import ast
 from pathlib import Path
-import yaml
 
 from .api import ExtensionError
-from .repository_provider import SystemRepositoryProvider, repository_names, repository_object_root
+from .repository_provider import (
+    RepositoryProvider, SystemRepositoryProvider, installed_providers,
+    repository_descriptor, repository_names, repository_object_root,
+)
+
+
+def _peer_benchmarks(provider):
+    """Read live experiment names, never a locator's registration-time baseline."""
+    names = set()
+    for peer in installed_providers().values():
+        if not isinstance(peer, RepositoryProvider) or peer.name == provider.name:
+            continue
+        path = peer.paths().get("experiments")
+        if path:
+            names.update(repository_names(Path(path), "experiments"))
+    return names
 
 
 def additions(provider, context):
@@ -29,18 +44,22 @@ def additions(provider, context):
     provider.handle('repository_entries', {'kind': repo_kind, 'entries': [
         [p.name, str(native_root)] for p in sorted(native_root.iterdir())]})
     native_benchmarks = set(context.get('native_benchmarks', ()))
-    ns = yaml.safe_load((repository / 'repo.yaml').read_text())['repo']['namespace']
+    ns = repository_descriptor(repository)['namespace']
+    qualify = set()
+    if kind == 'benchmarks' and context.get('namespaced') and ns != 'builtin':
+        qualify = native_benchmarks | _peer_benchmarks(provider)
     result = []
     for name in names:
         definition = root / name / ('system.py' if repo_kind == 'systems' else 'experiment.py')
         if definition.resolve() == (native_root / name / definition.name).resolve():
             continue
         if kind == 'benchmarks':
-            if name not in native_benchmarks:
-                result.append(name)
-            elif context.get('namespaced') and ns != 'builtin':
-                # Keep the native short name and identify the alternate experiment.
+            # Keep unique short names. A peer can own the same name even
+            # when the native collection has no corresponding benchmark.
+            if name in qualify:
                 result.append(ns + '.' + name)
+            elif name not in native_benchmarks:
+                result.append(name)
         elif kind == 'systems':
             if isinstance(provider, SystemRepositoryProvider):
                 if name in provider.base_classes:
@@ -51,10 +70,16 @@ def additions(provider, context):
             display = (ns + '.' + name) if context['namespaced'] and ns != 'builtin' else name
             if not context['namespaced'] and name in native_benchmarks:
                 continue  # alternate implementation selected only via feature
-            text = definition.read_text(encoding='utf-8')
+            # Do not execute a definition during listing, or treat comments
+            # and quoted examples as programming models or scaling modes.
+            try:
+                tree = ast.parse(definition.read_text(encoding="utf-8"), filename=str(definition))
+            except SyntaxError as exc:
+                raise ExtensionError("Invalid experiment definition: " + str(definition)) from exc
+            references = {ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
             selected = {}
             for token, (category, value) in context['exp_dict'].items():
-                if token in text:
+                if token in references:
                     selected.setdefault(category, []).append(value)
             suffix = ''
             for category in ('programming_model', 'scaling'):

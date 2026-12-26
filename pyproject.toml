@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "benchpark-container-extension"
-version = "1.1.0"
+version = "1.0.0.dev12+par2.overlay2.thinhooks1.setup1.imagebuild1.disposable3"
 description = "External Common Base Container execution and per-run CER for Benchpark"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ container = "benchpark_container.container_cli:command_descriptor"
 where = ["src"]
 
 [tool.setuptools.package-data]
-benchpark_container = ["resources/**/*", "resources/*"]
+benchpark_container = ["resources/**/*", "resources/*", "legacy-measurement-contexts.json", "legacy-measurement-apps.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

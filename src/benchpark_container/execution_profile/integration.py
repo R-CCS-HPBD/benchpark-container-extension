@@ -12,10 +12,10 @@ from pathlib import Path
 from .binding import bind_plan, load_binding
 
 
-def wrap_concrete_plan(original):
+def wrap_concrete_plan(original, *, binding=None):
     @functools.wraps(original)
     def profiled(*args, **kwargs):
-        binding_path = os.environ.get("BPCE_EXECUTION_BINDING")
+        binding_path = binding if binding is not None else os.environ.get("BPCE_EXECUTION_BINDING")
         if not binding_path:
             if os.environ.get("BPCE_MPI_QUALIFIED_ROUTE"):
                 raise ValueError("MPI qualified route requires BPCE_EXECUTION_BINDING")
@@ -34,7 +34,7 @@ def wrap_concrete_plan(original):
 # BEGIN BPCE QUALIFIED MPI ROUTE P1 (opt-in)
         route_path = os.environ.get("BPCE_MPI_QUALIFIED_ROUTE")
         if route_path:
-            from .mpi_resolution import attach_to_bound_plan, load_selected_route
+            from .route import attach_to_bound_plan, load_selected_route
             route = load_selected_route(Path(route_path))
             result = attach_to_bound_plan(result, raw, profile, policy, receipt, route,
                                           identity_fn=identity)

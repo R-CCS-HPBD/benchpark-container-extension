@@ -1,16 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure versioned execution-plan validation; no runtime/collector imports."""
 import json
+import math
+import re
 from .util import ValidationError, identity, expand, check_no_secrets
 from .contracts import (validate_accelerator_contract, validate_preparation,
                         validate_environment, validate_targets)
 from .reproducibility_rules import validate_model_artifacts
 
 
-def validate_plan_version(plan):
-    if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] not in (1, 2, 3):
+def validate_plan_header(plan, *, archived=False):
+    """Check portable fields before traversing a plan or reading older CERs."""
+    if not isinstance(plan, dict) or (
+            (not archived or "schema_version" in plan)
+            and (type(plan.get("schema_version")) is not int or plan["schema_version"] not in (1, 2, 3))):
         raise ValidationError("Unsupported execution plan schema_version; expected 1, 2 or 3")
-    from .environment_snapshot import validate_environment_binding
+    runtime = plan.get("runtime", {})
+    if not isinstance(runtime, dict) or not isinstance(runtime.get("backend_options", {}), dict):
+        raise ValidationError("Invalid execution plan runtime or backend options")
+    if "profiler" in plan:
+        profiler = plan["profiler"]
+        if (type(profiler) is not dict or type(profiler.get("enabled")) is not bool
+                or (not profiler["enabled"] and set(profiler) != {"enabled"})):
+            raise ValidationError("Invalid Profiler switch or conflicting disabled plan")
+
+
+def validate_plan_version(plan):
+    validate_plan_header(plan)
+    from .environment_snapshot import validate_environment_binding, validate_frozen_catalog
+    validate_frozen_catalog(plan)
     base = plan.get('base', {})
     snapshot = validate_environment_binding(base)
     if "rootfs" in plan.get("runtime", {}).get("backend_options", {}):
@@ -40,6 +58,8 @@ def _condition_payload(data):
         for key in ('image_build', 'image_publish', 'software_stack', 'benchmark_image_build'):
             if key in data:
                 scientific[key] = data[key]
+    if "resource_request" in data:
+        scientific["resource_request"] = data["resource_request"]
     if 'parallel' in data:
         scientific['parallel'] = data['parallel']
     if 'profiler' in data:
@@ -65,7 +85,33 @@ def workload_identity(data):
                      "workload": scientific})
 
 
-def concrete_plan(plan, variables, command, experiment="unknown", repeat="unknown"):
+def worker_argv(resources, spec, path, digest):
+    """The single coordinator launched by the standard Ramble template."""
+    args = [spec["runtime"]["worker_python"], str(resources / "runtime.pyz"),
+            "--spec", str(path), "--spec-sha256", digest, "--resources", str(resources),
+            "--run-root", str(resources.parent / "runs" / spec["condition_id"])]
+    if spec.get("parallel") is not None:
+        args.append("--parallel-launch")
+    return args
+
+
+def validate_command(command):
+    if (not isinstance(command, (list, tuple))
+            or any(not isinstance(line, str) or "\x00" in line for line in command)
+            or not any(line.strip() for line in command)):
+        raise ValidationError("Expected a nonempty command with text lines")
+
+
+def _measurement(key, value):
+    if (not isinstance(value, (str, bool, int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            or (isinstance(value, str) and re.search(r"(?<!\$)\{[A-Za-z_]\w*\}", value))):
+        raise ValidationError("Expected a concrete measurement variable: " + key)
+    return value
+
+
+def concrete_plan(plan, variables, command, experiment="unknown", repeat="unknown",
+                  *, resource_request=None):
     validate_plan_version(plan)
     # Values only; runtime helper never reopens System or experiment definitions.
     data = json.loads(json.dumps(plan))
@@ -81,13 +127,13 @@ def concrete_plan(plan, variables, command, experiment="unknown", repeat="unknow
             {STACK_SELECTOR: parameters[STACK_SELECTOR]} if STACK_SELECTOR in parameters else {})
     for key, value in list(parameters.items()):
         if key in variables:
-            parameters[key] = variables[key]
+            parameters[key] = _measurement(key, variables[key])
         elif isinstance(value, list):
             raise ValidationError("Matrix value is not concrete: " + key)
     for key in plan.get("export_variables", []):
         if key not in variables:
             raise ValidationError("Missing exported measurement variable: " + key)
-        parameters[key] = variables[key]
+        parameters[key] = _measurement(key, variables[key])
     data["parameters"] = parameters
     if 'parallel' in data:
         from .parallel.contract import resolve
@@ -98,11 +144,14 @@ def concrete_plan(plan, variables, command, experiment="unknown", repeat="unknow
     data["environment"] = expand(data["environment"], parameters)
     validate_environment(data["environment"], needs["python"])
     from .contracts import execution_tools
-    validate_targets(data["artifacts"], execution_tools(data).values(), concrete=True)
+    validate_targets(data["artifacts"], execution_tools(data).values(), concrete=True, runtime=data["runtime"])
     models = validate_model_artifacts(data["artifacts"])
     data.setdefault("validation", {})["concrete_models"] = models
-    check_no_secrets(command)
-    data["command"] = command
+    validate_command(command)
+    if resource_request is not None:
+        data["resource_request"] = dict(resource_request)
+    data["command"] = list(command)
+    check_no_secrets(data["command"])
     data["plan_sha256"] = identity(plan)
     # Exclude record-only location/repeat values from condition identity.
     scientific = _condition_payload(data)

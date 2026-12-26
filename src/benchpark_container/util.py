@@ -2,14 +2,80 @@
 """Portable, stdlib-only validation and persistence used on execution nodes."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import tempfile
+import urllib.parse
 
 
 class ValidationError(ValueError):
     pass
+
+
+_MODEL_AUTH = frozenset({
+    "HF_TOKEN", "HF_TOKEN_PATH", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN",
+    "W4_HF_TOKEN_FILE", "HF_TOKEN_FILE", "HF_API_TOKEN",
+})
+
+
+def execution_environment():
+    """Keep site and scheduler inputs, without setup-only model credentials."""
+    return {key: os.environ[key] for key in os.environ if key not in _MODEL_AUTH}
+
+
+def direct_oci_reference(value):
+    """One direct-image rule at Init and on execution nodes. Never resolve a tag."""
+    uri = value.get("uri")
+    ref = uri.removeprefix("docker://") if isinstance(uri, str) else ""
+    repo, _, digest = ref.partition("@sha256:")
+    # Preserve shorthand Docker Hub names, ports and non-latest tags with
+    # exact digests. A URL scheme or a relative path is not a repository.
+    part = r"[A-Za-z0-9]+(?:(?:[._]|__|-+)[A-Za-z0-9]+)*"
+    registry = r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]+)?"
+    pattern = rf"(?:(?:{registry})/)?{part}(?:/{part})*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{{0,127}})?"
+    if not re.fullmatch(pattern, repo) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValidationError("Use immutable repo reference repository@sha256:<64 lowercase hex> "
+                              "or file:///absolute.sif; mutable tags/ranges are rejected")
+    if repo.endswith(":latest"):
+        raise ValidationError("latest is not permitted; use the digest reference without a latest tag")
+    if len(set(digest)) == 1:
+        raise ValidationError("Placeholder image digest is not executable")
+    if (value.get("kind", "oci") != "oci" or value.get("sha256", digest) != digest
+            or value.get("digest", "sha256:" + digest) != "sha256:" + digest):
+        raise ValidationError("OCI image identity does not match declared kind or digest")
+    return ref
+
+
+def native_image_platform(machine):
+    """Canonical image CPU for an actual machine name, never an emulation fallback."""
+    return {"x86_64": "linux/amd64", "aarch64": "linux/arm64", "arm64": "linux/arm64"}.get(machine)
+
+
+class DuplicateJSONKey(ValidationError):
+    """A JSON object contains more than one value for the same key."""
+
+
+def unique_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise DuplicateJSONKey('Duplicate JSON key: ' + key)
+        out[key] = value
+    return out
+
+
+def strict_json(data):
+    def reject_constant(_value):
+        raise ValidationError("Nonfinite JSON number")
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            reject_constant(value)
+        return result
+    return json.loads(data, object_pairs_hook=unique_object, parse_constant=reject_constant,
+                      parse_float=finite_float)
 
 
 def json_bytes(value):
@@ -58,10 +124,12 @@ def atomic_json_verified(path, data):
         return 'created'
     except FileExistsError:
         try:
-            existing = json.loads(path.read_text(encoding='utf-8'))
+            if path.is_symlink() or not path.is_file():
+                raise OSError("not a regular file")
+            existing = path.read_bytes()
         except (OSError, ValueError) as error:
-            raise ValidationError('Existing immutable JSON is unreadable: ' + str(path)) from error
-        if existing != data:
+            raise ValidationError('Immutable JSON is unreadable: ' + str(path)) from error
+        if existing != json_bytes(data) + b"\n":
             raise ValidationError('Immutable JSON content changed: ' + str(path))
         return 'existing-identical'
 
@@ -100,6 +168,8 @@ def check_no_secrets(value):
     """Reject credential-looking declarations; runtime does not dump os.environ."""
     if isinstance(value, dict):
         for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValidationError("Configuration object keys must be strings")
             if SECRET.search(k):
                 raise ValidationError("Secret-bearing configuration is not permitted: " + k)
             check_no_secrets(v)
@@ -107,8 +177,33 @@ def check_no_secrets(value):
         for v in value:
             check_no_secrets(v)
     elif isinstance(value, str):
-        if re.search(r"https?://[^/\s]+@", value) or re.search(r"(?i)(token|api_key|password)=", value):
+        # An exact version in the embedded recipe is not a token assignment.
+        # Keep scanning comments, options, and the rest of the declaration.
+        if "token==" in value.lower():
+            value = re.sub(r"(?im)^[ \t]*[A-Za-z0-9][A-Za-z0-9._-]*token(?===v?[0-9])", "pkg", value)
+        if re.search(r"(?i)https?://[^/\s]+@", value) or re.search(r"(?i)(token|api_key|password)=", value):
             raise ValidationError("Credential-bearing URI/argument must not be persisted")
+
+
+def validate_https(value, *, transient=False):
+    if not isinstance(value, str):
+        raise ValidationError("Public resource URL must be a string")
+    message = "Public resource requires an HTTPS URL without credentials/fragment"
+    try:
+        u = urllib.parse.urlsplit(value)
+        port = u.port
+    except ValueError:
+        raise ValidationError(message) from None
+    if (u.scheme != "https" or not u.hostname or u.username is not None or u.password is not None
+            or "#" in value or "\\" in value or u.netloc.endswith(":") or port == 0
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValidationError(message)
+    if not transient:
+        check_no_secrets(value)
+        for key, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True):
+            if re.search(r"(?:^|[_-])(?:token|passwd|password|credential|api[_-]?key|access[_-]?key|secret|signature|sig)(?:[_-]|$)", key, re.I):
+                raise ValidationError("Credential-bearing resource URL must not be persisted")
+    return u
 
 
 def expand(value, variables):
@@ -131,15 +226,22 @@ def expand(value, variables):
     return result
 
 
-def publish_validated_directory(candidate, final, failures, marker):
+def publish_validated_directory(candidate, final, failures, marker=None, *, verify=None):
     """Caller holds the object lock and has validated the sealed candidate."""
     import uuid
+    if os.path.lexists(final):
+        raise ValidationError("Publication destination already exists")
     owned = candidate.stat()
-    digest = sha256(candidate / marker)
+    if (marker is None) == (verify is None):
+        raise ValidationError("Specify one publication marker or object verifier")
+    digest = sha256(candidate / marker) if marker is not None else None
     try:
         os.rename(candidate, final)
-        if (not os.path.samestat(owned, final.lstat())
-                or (final / marker).is_symlink() or sha256(final / marker) != digest):
+        if not os.path.samestat(owned, final.lstat()):
+            raise ValidationError("Published directory or reference changed")
+        if verify is not None:
+            verify(final)
+        elif (final / marker).is_symlink() or sha256(final / marker) != digest:
             raise ValidationError("Published directory or reference changed")
     except BaseException:
         if not candidate.exists() and final.exists() and os.path.samestat(owned, final.lstat()):

@@ -26,6 +26,7 @@ def load_unique(group, name):
         value = matches[0].load()()
     except Exception as e:
         raise ExtensionError("Cannot load %s:%s: %s" % (group, name, e)) from e
-    if getattr(value, "api_version", None) != API_VERSION or getattr(value, "name", None) != name:
+    version = getattr(value, "api_version", None)
+    if type(version) is not int or version != API_VERSION or getattr(value, "name", None) != name:
         raise ExtensionError("Incompatible extension API/name: " + name)
     return value

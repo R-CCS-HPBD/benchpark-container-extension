@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Immutable releases, atomic registration and explicit catalog name resolution."""
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 import uuid
 
-from ..contracts import container_tools
 from ..util import ValidationError, atomic_json, safe_name, strict, sha256, identity, check_no_secrets
-from ..image_store import verify_managed, regular_path, read_json, digest_value
+from ..image_store import verify_managed, read_catalog_entry, digest_value, validate_image_binding
 from .config import load_yaml, read_config, locked, sync_dir, ensure_directories
-from .store import store_class, remote_reference, Skopeo
+from .store import store_class, remote_reference, Skopeo, local_layout, local_sif, verify_local_source
 
 
 def fixed_release(value):
@@ -20,6 +20,8 @@ def fixed_release(value):
 
 
 def validate_manifest(data):
+    if isinstance(data, dict) and type(data.get('schema_version')) is not int:
+        raise ValidationError('Unsupported image registration schema')
     if isinstance(data, dict) and data.get('schema_version') == 2:
         from .environments import validate_declaration
         return validate_declaration(data)
@@ -30,17 +32,11 @@ def validate_manifest(data):
     safe_name(data['name']); fixed_release(data['release'])
     if not isinstance(data['artifacts'], list) or not data['artifacts']:
         raise ValidationError('At least one image artifact is required')
-    seen = set()
+    seen = {}
     for item in data['artifacts']:
         strict(item, ('kind', 'uri', 'oci_layout', 'sha256', 'digest', 'platform', 'accelerator', 'runtimes', 'tools'),
                'image binding', ('kind', 'platform', 'tools', 'accelerator'))
-        if item['kind'] not in ('sif', 'oci'):
-            raise ValidationError('Unknown container artifact kind')
-        if item['platform'] not in ('linux/amd64', 'linux/arm64'):
-            raise ValidationError('Use a supported canonical platform: linux/amd64 or linux/arm64')
-        if item['accelerator'] not in ('none', 'nvidia', 'amd'):
-            raise ValidationError('Unknown image accelerator family')
-        container_tools(item['tools'])
+        validate_image_binding(item, seen)
         if ('uri' in item) == ('oci_layout' in item):
             raise ValidationError('Declare exactly one uri or oci_layout source')
         if item['kind'] == 'sif' and ('oci_layout' in item or 'digest' in item):
@@ -51,16 +47,10 @@ def validate_manifest(data):
             if key in item and (not isinstance(item[key], str) or not item[key]):
                 raise ValidationError('Image source must be a nonempty string')
         if 'digest' in item: digest_value(item['digest'])
-        if 'sha256' in item: digest_value('sha256:' + str(item['sha256']))
-        runtimes = item.get('runtimes', [])
-        if not isinstance(runtimes, list) or not all(isinstance(x, str) for x in runtimes) or len(set(runtimes)) != len(runtimes):
-            raise ValidationError('Runtime binding must be a unique list')
-        for runtime in runtimes:
-            safe_name(runtime, 'runtime name')  # Not a hardcoded list; supports future backends.
-        key = (item['kind'], item['platform'], item['accelerator'], tuple(sorted(runtimes)))
-        if key in seen:
-            raise ValidationError('Duplicate image binding')
-        seen.add(key)
+        if 'sha256' in item:
+            if not isinstance(item['sha256'], str):
+                raise ValidationError("SIF sha256 must be a string")
+            digest_value('sha256:' + item['sha256'])
     check_no_secrets(data)
     return data
 
@@ -84,36 +74,42 @@ class Catalog:
         self.header = load_yaml(self.root / 'catalog.yaml')
         strict(self.header, ('schema_version', 'name', 'catalog_id', 'store'), 'catalog',
                ('schema_version', 'name', 'catalog_id', 'store'))
-        if self.header['schema_version'] != 1:
+        if type(self.header['schema_version']) is not int or self.header['schema_version'] != 1:
             raise ValidationError('Unsupported Catalog schema')
         safe_name(self.header['name']); safe_name(self.header['catalog_id'])
         strict(self.header['store'], ('kind',), 'ArtifactStore', ('kind',))
         store_class(self.header['store']['kind'])
+
+    def check_header(self):
+        if identity(load_yaml(self.root / "catalog.yaml")) != identity(self.header):
+            raise ValidationError("Catalog header changed while registering a release")
 
     def _entry_path(self, name, release):
         safe_name(name); fixed_release(release)
         return self.root / 'entries' / name / (release + '.json')
 
     def read(self, name, release):
-        p = regular_path(self.root, str(self._entry_path(name, release).relative_to(self.root)))
-        entry = read_json(p)
-        if (type(entry.get('schema_version')) is not int or entry.get('schema_version') not in (1, 2) or entry.get('name') != name
-                or entry.get('release') != release or entry.get('catalog_id') != self.header['catalog_id']
-                or not isinstance(entry.get('artifacts' if entry.get('schema_version') == 1 else 'environments'), list)
-                or not entry.get('artifacts' if entry.get('schema_version') == 1 else 'environments')):
-            raise ValidationError('Catalog entry identity/schema mismatch')
-        body = dict(entry); expected = body.pop('entry_sha256', None)
-        if identity(body) != expected:
-            raise ValidationError('Immutable catalog entry checksum mismatch')
-        check_no_secrets(entry)
+        entry = read_catalog_entry(self.root, name, fixed_release(release), self.header['catalog_id'])
         if entry['schema_version'] == 2:
             from .environments import validate_entry
             validate_entry(self, entry)
         return entry
 
+    def _entries(self):
+        entries = self.root / 'entries'
+        if entries.is_symlink():
+            raise ValidationError("Catalog entries may not be a symlink")
+        with os.scandir(entries) as paths:
+            for directory in sorted(paths, key=lambda p: p.name):
+                if directory.is_symlink():
+                    raise ValidationError("Catalog directory may not be a symlink")
+                if directory.is_dir(follow_symlinks=False):
+                    with os.scandir(Path(directory.path)) as files:
+                        yield from (Path(f.path) for f in files if f.name.endswith('.json'))
+
     def list(self):
         rows = []
-        for path in sorted((self.root / 'entries').glob('*/*.json')):
+        for path in sorted(self._entries()):
             data = self.read(path.parent.name, path.stem)
             if data['schema_version'] == 2:
                 images = [self.image(e) for e in data['environments']]
@@ -154,9 +150,9 @@ class Catalog:
         data = json.loads(json.dumps(validate_manifest(declaration)))
         # Resolve mutable local source paths to bytes BEFORE idempotency checks.
         # A rewritten foo.sif must not silently reuse its previous release.
-        from urllib.parse import urlparse, unquote
         from ..image_store import verify_layout
-        copier = None
+        self.check_header()
+        copier, pinned_local = None, []
         for item in data['artifacts']:
             if item['kind'] == 'oci' and 'uri' in item:
                 reference = remote_reference(item['uri'])
@@ -169,18 +165,27 @@ class Catalog:
                     item['digest'] = pinned.rsplit('@', 1)[1]
                 elif 'digest' in item and item['digest'] != reference.rsplit('@', 1)[1]:
                     raise ValidationError('Declared source digest differs from registry reference')
-            if item['kind'] == 'sif' and 'sha256' not in item:
-                parsed = urlparse(item.get('uri', ''))
-                if parsed.scheme == 'file' and not parsed.netloc:
-                    item['sha256'] = sha256(Path(unquote(parsed.path)))
-            if 'oci_layout' in item and 'digest' not in item:
-                item['digest'] = verify_layout(item['oci_layout'])['root_digest']
+            if item['kind'] == 'sif':
+                source = local_sif(item['uri'])
+                if 'sha256' not in item:
+                    item['sha256'] = sha256(source)
+                else:
+                    pinned_local.append(item)
+            if 'oci_layout' in item:
+                layout = local_layout(item['oci_layout'])
+                if 'digest' not in item:
+                    item['digest'] = verify_layout(layout)['root_digest']
+                else:
+                    pinned_local.append(item)
         destination = self._entry_path(data['name'], data['release'])
         with locked(self.root / 'catalog.lock'):
+            self.check_header()
             if destination.exists():
                 old = self.read(data['name'], data['release'])
                 if old['registration_sha256'] != identity(data):
                     raise ValidationError('Immutable name/release already exists; choose a new release')
+                for item in pinned_local:
+                    verify_local_source(item)
                 self.validate(data['name'], data['release'])
                 return {'status': 'ALREADY_REGISTERED', 'entry': old}
             store = store_class(self.header['store']['kind'])(self.root)
@@ -200,6 +205,7 @@ class Catalog:
             # Publication is last. Earlier verified CAS objects can be orphans,
             # but a failed import never publishes an incomplete valid release.
             ensure_directories(self.root, str(destination.parent.relative_to(self.root)))
+            self.check_header()
             atomic_json(destination, entry)
             destination.chmod(0o444)
             sync_dir(destination.parent)

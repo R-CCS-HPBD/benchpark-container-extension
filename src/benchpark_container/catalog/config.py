@@ -2,42 +2,43 @@
 """Visible catalog registration, explicit aliases, no hidden precedence search."""
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import stat
-import yaml
 
 from ..util import ValidationError, atomic_json, safe_name, strict, check_no_secrets
+from ..yaml_loader import UniqueLoader as UniqueLoader, load_yaml_string
 
 
-class UniqueLoader(yaml.SafeLoader):
-    pass
-
-
-def mapping(loader, node, deep=False):
-    result = {}
-    for key_node, val_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if not isinstance(key, str) or key in result:
-            raise ValidationError('Catalog YAML has duplicate/non-string key')
-        result[key] = loader.construct_object(val_node, deep=deep)
-    return result
-
-
-UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+def load_yaml_with_digest(path):
+    """Parse and identify exactly the same bounded bytes."""
+    path = Path(path)
+    limit = 16 * 1024 * 1024
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValidationError("Catalog metadata must be a bounded regular file")
+            raw = source.read(limit + 1)
+            if len(raw) != info.st_size:
+                raise ValidationError("Catalog metadata changed during read")
+    except OSError as err:
+        raise ValidationError("Catalog metadata must be a bounded regular file") from err
+    try:
+        value = load_yaml_string(raw.decode("utf-8"))
+        check_no_secrets(value)
+    except ValidationError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise ValidationError('Invalid catalog YAML: ' + str(path)) from error
+    return value, hashlib.sha256(raw).hexdigest()
 
 
 def load_yaml(path):
-    path = Path(path)
-    if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode) or path.stat().st_size > 16*1024*1024:
-        raise ValidationError('Catalog metadata must be a bounded regular file')
-    try:
-        value = yaml.load(path.read_text('utf-8'), Loader=UniqueLoader)
-    except yaml.YAMLError as error:
-        raise ValidationError('Invalid catalog YAML: ' + str(path)) from error
-    check_no_secrets(value)
-    return value
+    return load_yaml_with_digest(path)[0]
 
 
 def config_path(path=None):
@@ -47,11 +48,14 @@ def config_path(path=None):
 
 def read_config(path=None):
     path = config_path(path)
-    if not path.exists():
+    try:
+        path.lstat()
+    except FileNotFoundError:
         return {'schema_version': 1, 'catalogs': {}, 'skopeo': 'skopeo'}
     data = load_yaml(path)
     strict(data, ('schema_version', 'catalogs', 'skopeo'), 'catalog registration', ('schema_version', 'catalogs'))
-    if data['schema_version'] != 1 or not isinstance(data['catalogs'], dict):
+    if (type(data['schema_version']) is not int or data['schema_version'] != 1
+            or not isinstance(data['catalogs'], dict)):
         raise ValidationError('Unsupported catalog registration schema')
     for name, value in data['catalogs'].items():
         safe_name(name, 'catalog alias')

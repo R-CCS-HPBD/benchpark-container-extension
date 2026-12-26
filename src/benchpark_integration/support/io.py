@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from benchpark_integration.api import ExtensionError, digest, plain
 STATE_DIR = ".benchpark-extensions"
@@ -19,6 +20,8 @@ def file_hash(path):
     return h.hexdigest()
 
 def relative_path(value):
+    if not isinstance(value, (str, Path)):
+        raise ExtensionError("Expected relative resource path")
     p = Path(value)
     if p.is_absolute() or not p.parts or any(x in ("..", ".") for x in p.parts):
         raise ExtensionError("Unsafe relative resource path: " + str(value))
@@ -46,21 +49,79 @@ def write_new_json(path, data):
     finally:
         os.unlink(temp)
 
-def save_system_snapshot(settings, dest):
-    if not settings:
-        return
-    data = plain(settings)
+def present(path):
+    """Missing means absent. Broken links and unreadable paths are not absent."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ExtensionError("Cannot inspect " + str(path)) from exc
+    return True
+
+
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return result
+
+
+def read_object(path, label):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("expected a regular file")
+        value = plain(json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique))
+        if not isinstance(value, dict):
+            raise ValueError("expected an object")
+        return value
+    except (ValueError, OSError, RecursionError) as exc:
+        raise ExtensionError(f"Invalid {label} at {path}: {exc}") from exc
+
+
+def _settings(data):
     if not isinstance(data, dict) or not all(NAME.fullmatch(n) for n in data):
-        raise ExtensionError("extension_settings must be a namespaced mapping")
+        raise ExtensionError("System snapshot extension_settings must be a namespaced mapping")
+    return data
+
+
+def save_system_snapshot(settings, dest):
+    if settings is None:
+        return
+    data = _settings(plain(settings))
+    if not data:
+        return
     body = {"schema_version": 1, "settings": data}
     write_new_json(Path(dest) / SNAPSHOT, dict(body, sha256=digest(body)))
 
+
 def read_system_snapshot(dest):
     path = Path(dest) / SNAPSHOT
-    if not path.is_file():
+    if not present(path):
         return {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = read_object(path, "System snapshot")
     checksum = data.pop("sha256", None)
-    if data.get("schema_version") != 1 or digest(data) != checksum:
+    if (set(data) != {"schema_version", "settings"} or type(data["schema_version"]) is not int
+            or data["schema_version"] != 1 or digest(data) != checksum):
         raise ExtensionError("System snapshot checksum/schema mismatch: " + str(path))
-    return data["settings"]
+    return _settings(data["settings"])
+
+
+def unique_yaml(text, label):
+    """Read declarations once, without implicitly replacing earlier keys."""
+    import yaml
+    class UniqueLoader(yaml.SafeLoader):
+        pass
+    def mapping(loader, node, deep=False):
+        out = {}
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node, deep=deep)
+            if not isinstance(key, str) or key in out:
+                raise ExtensionError("Duplicate/non-string key in " + label)
+            out[key] = loader.construct_object(value_node, deep=deep)
+        return out
+    UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    try:
+        return yaml.load(text, Loader=UniqueLoader)
+    except (yaml.YAMLError, UnicodeError, RecursionError) as exc:
+        raise ExtensionError("Invalid YAML in " + label) from exc

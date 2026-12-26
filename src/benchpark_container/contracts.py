@@ -5,6 +5,7 @@ Paths below are versioned private container ABI, not host filesystem guesses.
 Tool *values* come from System/Base declarations, never from fallback names.
 """
 from pathlib import PurePosixPath
+import math
 import re
 from .util import ValidationError, strict
 
@@ -61,6 +62,24 @@ def preparation_needs(spec):
             raise ValidationError(key + ' must be a mapping')
     if spec.get('requirement_pins') and not spec.get('requirements'):
         raise ValidationError('Requirement pins without requirements')
+    # Apply the same checks to the declaration and the frozen plan before
+    # invoking the first preparation tool.
+    from .reproducibility_rules import ReproducibilityError, pin_inventory, protected_names
+    for key in ("requirements", "setup_scripts"):
+        for path in spec.get(key, []):
+            parts = PurePosixPath(path)
+            if (not path.strip() or not parts.parts or parts.is_absolute() or ".." in parts.parts
+                    or any(c in path for c in "\r\n\x00")):
+                raise ValidationError(key + ": Unsafe relative artifact path: " + path)
+    protected = spec.get("protected_packages", {})
+    try:
+        protected_names(protected)
+        pin_inventory(spec.get("requirement_pins", {}))
+    except ReproducibilityError as error:
+        raise ValidationError(str(error)) from error
+    for module in (*protected.values(), *spec.get("smoke_imports", [])):
+        if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
+            raise ValidationError("Invalid import module")
     legacy = spec.get('dependency_policy') == DEPENDENCY_POLICY
     pip = legacy or bool(spec.get('requirements'))
     python = pip or bool(spec.get('protected_packages') or spec.get('smoke_imports'))
@@ -92,8 +111,10 @@ def validate_environment(environment, python_required):
     if not isinstance(environment, dict):
         raise ValidationError('environment must be a mapping')
     for key, value in environment.items():
-        if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z_]\w*', key)
-                or not isinstance(value, (str, int, float))):
+        if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key)
+                or not isinstance(value, (str, int, float))
+                or (isinstance(value, str) and any(c in value for c in "\n\r\x00"))
+                or (isinstance(value, float) and not math.isfinite(value))):
             raise ValidationError('Invalid environment declaration')
         if key.startswith(('BPCE_', 'APPTAINER', 'SINGULARITY')):
             raise ValidationError('Container environment ownership conflict: ' + key)
@@ -106,16 +127,31 @@ def validate_environment(environment, python_required):
 
 
 
+def execution_timeout(value):
+    """The launch limit applies to the coordinator and the underlying runtime."""
+    if type(value) in (int, float, str):
+        try:
+            seconds = float(value)
+        except (OverflowError, ValueError):
+            pass
+        else:
+            if 0 < seconds <= 7 * 86400:
+                return seconds
+    raise ValidationError("Invalid timeout_seconds")
+
+
 def validate_setup_timeout(timeout):
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 7 * 86400:
         raise ValidationError("Invalid setup timeout_seconds")
 
 
-def runtime_settings(value):
+def _runtime_settings(value, *, selected):
+    """Validate declarations before activating external provider code."""
+    from .backends.registry import backend_class, external_registration
+    from .acquisition import validate_policy
     strict(value, ('runtime', 'executable', 'worker_python', 'image_cache', 'gpu', 'backend_options', 'providers', 'image_policy'),
            'System execution', ('runtime', 'executable', 'worker_python', 'image_cache'))
-    from .backends.registry import backend_class
-    backend = backend_class(value['runtime'], value.get('providers', []))
+    external = external_registration(value['runtime'], value.get('providers', []))
     if not isinstance(value.get('backend_options', {}), dict):
         raise ValidationError('backend_options must be a System mapping')
     for key in ('executable', 'worker_python'):
@@ -124,8 +160,11 @@ def runtime_settings(value):
         raise ValidationError('image_cache must be an absolute System path')
     if value.get('gpu', 'none') not in ('none', 'nvidia', 'amd'):
         raise ValidationError('Unknown GPU passthrough policy')
+    if external is not None and not selected:
+        # Its options and capabilities require loading trusted host code.
+        return None
     result = dict(value, gpu=value.get('gpu', 'none'))
-    from .acquisition import validate_policy
+    backend = backend_class(result['runtime'], result.get('providers', []))
     validate_policy(result.get('image_policy', 'cache'), backend)
     backend.validate_config(result)
     if result['gpu'] not in backend.capabilities.accelerators:
@@ -133,11 +172,22 @@ def runtime_settings(value):
     return result
 
 
-def validate_targets(artifacts, tools=(), concrete=False):
+def validate_runtime_registration(value):
+    _runtime_settings(value, selected=False)
+
+
+def runtime_settings(value):
+    return _runtime_settings(value, selected=True)
+
+
+def validate_targets(artifacts, tools=(), concrete=False, *, runtime=None):
+    """Check the complete mount view, including selected System bindings."""
     targets = []
-    for artifact in artifacts:
+    site = runtime.get("backend_options", {}).get("site_mounts", []) if runtime else []
+    absolute_tools = [str(PurePosixPath(tool)) for tool in tools if tool.startswith("/")]
+    for artifact in (*artifacts, *site):
         target = artifact['target']
-        if (not isinstance(target, str) or not target.startswith('/') or target == '/'
+        if (not isinstance(target, str) or not target.startswith('/') or str(PurePosixPath(target)) == '/'
                 or '..' in PurePosixPath(target).parts or '//' in target
                 or any(c in target for c in ':,\n\r\x00')):
             raise ValidationError('Invalid mount target: ' + repr(target))
@@ -147,8 +197,8 @@ def validate_targets(artifacts, tools=(), concrete=False):
         for protected in (ROOT,) + BASE_PROTECTED_ROOTS:
             if target == protected or target.startswith(protected + '/') or protected.startswith(target + '/'):
                 raise ValidationError('Mount would replace a reserved/Base filesystem region: ' + target)
-        for tool in tools:
-            if tool.startswith('/') and (tool == target or tool.startswith(target + '/')):
+        for tool in absolute_tools:
+            if tool == target or tool.startswith(target + '/'):
                 raise ValidationError('Mount would hide a declared Base tool: ' + tool)
         if any(target == old or target.startswith(old + '/') or old.startswith(target + '/') for old in targets):
             raise ValidationError('Overlapping mount targets: ' + target)
@@ -230,7 +280,17 @@ def uses_stack_validation(spec):
     return spec.get("preparation_lifecycle") in (STACK_VALIDATION_A, BENCHMARK_GENERATION)
 
 
+def validate_build_source(image, *, build, publish):
+    """Setup supports building from a plain Base and publishing a single SIF."""
+    if build and image.get("environment_snapshot") is not None:
+        raise ValidationError("Image construction from composite Base+Overlay is not supported; select a plain Base")
+    if publish and image.get("overlay") is not None:
+        raise ValidationError("Setup publication currently requires a plain SIF result")
+
+
 def validate_setup_contract(spec):
+    validate_build_source(spec.get("base", {}), build="image_build" in spec or "benchmark_image_build" in spec,
+                          publish="image_publish" in spec)
     if "software_stack" in spec:
         from .stack_contract import validate_frozen_stack
         validate_frozen_stack(spec)

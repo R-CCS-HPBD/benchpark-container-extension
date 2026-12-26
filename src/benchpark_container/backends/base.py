@@ -10,15 +10,18 @@ import re
 import shutil
 import subprocess
 
-from ..util import ValidationError
+from ..util import ValidationError, execution_environment, direct_oci_reference
 
 API_VERSION = 1
 GPU_ENV = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
 
 
-def gpu_environment(environment, disposable_accelerator=None):
+def gpu_environment(environment, disposable_accelerator=None, *, allocation=None):
     """Apply existing allocation masks; keep an explicitly selected UUID subset."""
-    masks = {key: os.environ[key] for key in GPU_ENV if key in os.environ}
+    source = os.environ if allocation is None else allocation
+    masks = {key: source[key] for key in GPU_ENV if key in source}
+    if any(not isinstance(value, str) for value in masks.values()):
+        raise ValidationError("Invalid GPU visibility in allocation")
     keys = {"nvidia": ("CUDA_VISIBLE_DEVICES",), "amd": ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")}
     for key in keys.get(disposable_accelerator, ()):
         requested = environment.get(key)
@@ -83,6 +86,14 @@ class ExecutionRequest:
     invocation_id: str = None
 
     def __post_init__(self):
+        if not isinstance(self.command, (tuple, list)):
+            raise ValidationError("command must be an argument vector")
+        if not isinstance(self.mounts, (tuple, list)):
+            raise ValidationError("mounts must be a sequence of Mount values")
+        if not isinstance(self.environment, Mapping):
+            raise ValidationError("environment must be a mapping")
+        if not isinstance(self.accelerator, str) or not self.accelerator:
+            raise ValidationError("accelerator must be a name")
         object.__setattr__(self, "mounts", tuple(self.mounts))
         object.__setattr__(self, "command", tuple(self.command))
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -117,13 +128,7 @@ class RuntimeCapabilities:
 def oci_reference(base):
     if base.get("kind") != "oci":
         raise ValidationError("This backend requires a pinned OCI image; SIF is unsupported")
-    uri = base.get("uri", "")
-    if uri.startswith("docker://"):
-        uri = uri[len("docker://"):]
-    if (not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[0-9a-f]{64}', uri)
-            or '://' in uri):
-        raise ValidationError("OCI image must be repository@sha256:<64 lowercase hex>; mutable tags are not allowed")
-    return uri
+    return direct_oci_reference(base)
 
 
 class RuntimeBackend:
@@ -159,7 +164,7 @@ class RuntimeBackend:
             self.attempt = self.attempt.resolve(strict=True)
 
     def host_env(self):
-        env = dict(os.environ)
+        env = execution_environment()
         for key in list(env):
             if key.startswith(("APPTAINER_", "APPTAINERENV_", "SINGULARITY_", "SINGULARITYENV_")):
                 env.pop(key)
@@ -175,6 +180,17 @@ class RuntimeBackend:
     def observe_runtime(self):
         return {"name": self.name, "version": self.version(), "executable": self.executable,
                 "backend_api_version": self.api_version}
+
+    @classmethod
+    def matches_measurement_launch(cls, spec, observed):
+        """Check the recorded program without resolving PATH on the reader."""
+        runtime = observed["runtime"]
+        executable = runtime["executable"]
+        requested = spec["runtime"]["executable"]
+        return (runtime["name"] == cls.name and os.path.isabs(executable)
+                and observed["command"][0] == executable
+                and (executable == os.path.normpath(requested) if os.path.isabs(requested)
+                     else os.path.basename(executable) == os.path.basename(requested)))
 
     def resolve_image(self, base, timeout):
         raise NotImplementedError
@@ -284,7 +300,7 @@ class RuntimeBackend:
         disposable = "rootfs" in self.settings.get("backend_options", {})
         env.update(gpu_environment(env, self.settings.get("gpu") if disposable else None))
         request = ExecutionRequest(image, tuple(all_mounts), env, pwd,
-                                   tuple(command), self.settings.get("gpu", "none"))
+                                   command, self.settings.get("gpu", "none"))
         if "rootfs" in self.settings.get("backend_options", {}):
             from ..disposable import plan_admission
             (scratch / "home").mkdir(mode=0o700, exist_ok=True)
@@ -311,8 +327,8 @@ def command_scope(runtime, command):
     if scope is None:
         yield
     else:
-        with scope(command):
-            yield
+        with scope(command) as binding:
+            yield binding
 
 
 @dataclass(frozen=True)
@@ -322,6 +338,11 @@ class PreparedCommand:
     host_environment: Mapping
     host_cwd: str = None
     _event: dict = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def bind(cls, runtime, command, event):
+        return cls(tuple(command), MappingProxyType(dict(runtime.host_env())),
+                   getattr(runtime, "disposable_host_cwd", None), event)
 
     def report_outcome(self, code, state):
         """Deliver the result before command scope decides how to release resources."""
@@ -335,7 +356,8 @@ class PreparedCommand:
 def prepared_command(runtime, command):
     """Adapt legacy backends without exposing in-place argv mutation to callers."""
     private = list(command)
-    with command_scope(runtime, private):
-        yield PreparedCommand(tuple(private), MappingProxyType(dict(runtime.host_env())),
-                              getattr(runtime, "disposable_host_cwd", None),
-                              getattr(runtime, "active_disposable_event", None))
+    with command_scope(runtime, private) as binding:
+        if isinstance(binding, PreparedCommand):
+            yield binding
+        else:
+            yield PreparedCommand.bind(runtime, private, getattr(runtime, "active_disposable_event", None))

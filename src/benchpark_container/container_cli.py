@@ -40,7 +40,7 @@ def setup_parser(parser):
     p.add_argument('--runtime', action='append', default=[])
     p.add_argument('--python', dest='base_python', default=None,
                    help='Declare Base Python for requested Python preparation; omitted otherwise')
-    p.add_argument('--shell', dest='base_shell', default='bash')
+    p.add_argument('--shell', dest='base_shell')
     p.add_argument('--skopeo', help='Explicit host OCI copier executable')
     p.add_argument('--timeout', type=int, default=3600)
     p = sub.add_parser('catalog')
@@ -60,22 +60,25 @@ def declaration(args):
             raise ValidationError('Source may be supplied only once')
         args.source = positional
     if args.manifest:
-        if any((args.name, args.release, args.kind, args.source, args.oci_layout, args.platform,
-                args.accelerator, args.sha256, args.digest, args.runtime)):
+        if args.runtime or any(value is not None for value in (
+                args.name, args.release, args.kind, args.source, args.oci_layout, args.platform,
+                args.accelerator, args.sha256, args.digest, args.base_shell, args.base_python)):
             raise ValidationError('--manifest cannot be combined with inline image declarations')
-        data = load_yaml(args.manifest)
+        from .catalog.manager import validate_manifest
+        data = validate_manifest(load_yaml(args.manifest))
         # Relative source references are anchored to the declaration, not CWD.
         parts = data.get('artifacts', []) if data.get('schema_version') != 2 else [e.get('base', {}) for e in data.get('environments', [])]
         for item in parts:
             if 'oci_layout' in item and not Path(item['oci_layout']).is_absolute():
-                item['oci_layout'] = str((args.manifest.resolve().parent / item['oci_layout']).resolve())
+                location = Path(item['oci_layout']).expanduser()
+                item['oci_layout'] = str(args.manifest.resolve().parent / location)
         return data
     from .catalog.inputs import complete_registration
     complete_registration(args)
     if not all((args.name, args.release, args.kind, args.platform, args.accelerator)):
         raise ValidationError('Image platform cannot be inferred; declare --platform (GPU compatibility requires --accelerator)')
-    tools = {'shell': args.base_shell}
-    if args.base_python:
+    tools = {'shell': 'bash' if args.base_shell is None else args.base_shell}
+    if args.base_python is not None:
         tools['python'] = args.base_python
     item = {'kind': args.kind, 'platform': args.platform, 'accelerator': args.accelerator,
             'runtimes': args.runtime, 'tools': tools}
@@ -84,7 +87,7 @@ def declaration(args):
         if args.kind == 'sif' and not source.startswith('file://'):
             source = Path(source).expanduser().resolve(strict=True).as_uri()
         item['uri'] = source
-    if args.oci_layout: item['oci_layout'] = str(args.oci_layout.expanduser().resolve(strict=True))
+    if args.oci_layout: item['oci_layout'] = str(args.oci_layout.expanduser().absolute())
     if args.sha256: item['sha256'] = args.sha256
     if args.digest: item['digest'] = args.digest
     return {'schema_version': 1, 'name': args.name, 'release': args.release, 'artifacts': [item]}
@@ -118,8 +121,9 @@ def command(args):
                 raise ValidationError('Register the catalog alias first: ' + str(args.catalog))
             if args.timeout <= 0:
                 raise ValidationError('--timeout must be positive')
-            result = Catalog(config['catalogs'][args.catalog]).register(declaration(args),
-                      skopeo=args.skopeo or config['skopeo'], timeout=args.timeout)
+            args.skopeo = args.skopeo or config['skopeo']
+            result = Catalog(config['catalogs'][args.catalog]).register(
+                declaration(args), skopeo=args.skopeo, timeout=args.timeout)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (ValidationError, OSError, ValueError, KeyError) as error:

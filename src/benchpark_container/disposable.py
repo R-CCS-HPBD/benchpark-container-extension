@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side admission for one invocation of a native disposable rootfs."""
 import hashlib
-import json
+from io import StringIO
 import os
 import pkgutil
 import platform
@@ -16,9 +16,10 @@ from pathlib import Path, PurePosixPath
 
 from .artifacts import content_identity
 from .backends.base import Mount
-from .util import ValidationError, atomic_json, sha256, strict
+from .util import ValidationError, atomic_json, sha256, strict, strict_json
 
 CONTROL = "/bpce/.launch-admission"
+GUARD_ARGV = ("/bin/bash", "--noprofile", "--norc", "-p", CONTROL + "/guard.sh")
 EVIDENCE = "/bpce/.launch-evidence"
 SCRIPT = "/bpce/benchmark.sh"
 # Explicit, qualified Apptainer topology view (not fixed software inputs).
@@ -135,21 +136,22 @@ def plan_admission(rt, request):
             if target == "/bpce/home" or target == "/sys" or target.startswith("/sys/"):
                 reject("target reserved by qualified Apptainer profile: " + target)
     request = replace(request, mounts=tuple(mounts), environment=env, command=(
-        "/bin/bash", "--noprofile", "--norc", "-p", CONTROL + "/guard.sh", token, rt.name,
-        *request.command))
+        *GUARD_ARGV, token, rt.name, *request.command))
     rt.disposable_plans[token] = request
     return request
 
 
-def _host_mounts():
+def _mount_path(value):
     # Kernel mountinfo uses octal escapes for spaces, tabs, newlines and backslashes.
-    def unescape(value):
-        return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), value)
+    return re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), value)
+
+
+def _host_mounts():
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as stream:
         mounts = {}
         for line in stream:
             _, _, device, root, target, _ = line.split(" ", 5)
-            mounts.setdefault(Path(unescape(target)), []).append((device, Path(unescape(root))))
+            mounts.setdefault(Path(_mount_path(target)), []).append((device, Path(_mount_path(root))))
     return mounts
 
 
@@ -180,21 +182,39 @@ def _receipt(rt, root):
     shutil.copyfile(path, copied)
     if sha256(copied) != ref["sha256"]:
         reject("site mount receipt changed")
-    receipt = json.loads(copied.read_bytes())
+    receipt = strict_json(copied.read_bytes())
+    declarations = _receipt_entries(receipt)
+    if (receipt["runtime_sha256"] != sha256(Path(rt.executable))
+            or receipt["runtime_version"] != rt.version() or receipt["architecture"] != platform.machine()
+            or receipt["kernel"] != platform.release()):
+        reject("site mount receipt does not match this execution node")
+    for name, digest in receipt["configuration"].items():
+        if sha256(Path(name)) != digest:
+            reject("site configuration changed")
+    entries = {}
+    for target, mount in declarations.items():
+        source = Path(mount["source"]).resolve(strict=True)
+        if content_identity(source)["sha256"] != mount["sha256"]:
+            reject("site mount source changed: " + target)
+        entries[target] = (source, mount["fstype"])
+    return entries
+
+
+def _receipt_entries(receipt):
+    """Validate the saved declaration without opening paths on a review host."""
     keys = {"schema_version", "runtime_sha256", "runtime_version", "architecture", "kernel",
             "configuration", "mounts"}
     strict(receipt, keys, "site mount receipt", keys)
     if (type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
-            or receipt["runtime_sha256"] != sha256(Path(rt.executable))
-            or receipt["runtime_version"] != rt.version() or receipt["architecture"] != platform.machine()
-            or receipt["kernel"] != platform.release()):
-        reject("site mount receipt does not match this execution node")
+            or not _digest(receipt["runtime_sha256"])
+            or not all(isinstance(receipt[key], str) and receipt[key].strip()
+                       for key in ("runtime_version", "architecture", "kernel"))):
+        reject("invalid site mount receipt identity")
     config = receipt["configuration"]
     if not isinstance(config, dict) or not config:
         reject("site receipt requires pinned runtime configuration files")
-    for name, digest in config.items():
-        if not _absolute(name) or not _digest(digest) or sha256(Path(name)) != digest:
-            reject("site configuration changed")
+    if any(not _absolute(name) or not _digest(digest) for name, digest in config.items()):
+        reject("invalid site configuration reference")
     entries = {}
     if not isinstance(receipt["mounts"], list):
         reject("invalid site mount list")
@@ -207,12 +227,9 @@ def _receipt(rt, root):
                 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", m["fstype"])
                 or m["expected_mode"] != "ro" or m["class"] != "fixed"):
             reject("site receipts only qualify exact immutable read-only mounts")
-        source = Path(m["source"]).resolve(strict=True)
-        if content_identity(source)["sha256"] != m["sha256"]:
-            reject("site mount source changed: " + target)
         if any(PurePosixPath(target).is_relative_to(t) or PurePosixPath(t).is_relative_to(target) for t in entries):
             reject("overlapping site mount receipt entries")
-        entries[target] = (source, m["fstype"])
+        entries[target] = m
     return entries
 
 
@@ -225,7 +242,7 @@ def _write_row(stream, *fields):
 def _ce_mount_table():
     """Read host propagation groups and identify actual source mounts by FD ID."""
     def decode(path):
-        return Path(re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), path))
+        return Path(_mount_path(path))
 
     table, groups = {}, set()
     with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
@@ -302,7 +319,7 @@ def _attempt_marker(directory):
     if not path.is_file() or path.is_symlink():
         return False
     try:
-        record = json.loads(path.read_bytes())
+        record = strict_json(path.read_bytes())
     except (UnicodeError, ValueError):
         return False
     return (isinstance(record, dict) and record.get("kind") == "benchpark-container-execution-record"
@@ -473,6 +490,30 @@ def _emit_mounts(rt, request, root, manifest):
             reject("read-only and writable sources overlap: " + str(source))
 
 
+def _control_inputs(root):
+    """Capture just the host-owned launch files, never the writable workload."""
+    control, observed = root / "control", root / "observed"
+    if any(p.is_symlink() or not p.is_dir() for p in (control, observed)):
+        reject("changed admission directories")
+    inputs = {"control": _source_id(control), "observed": _source_id(observed)}
+    for path in (root / "owner.sh", *control.iterdir(), root / "mount-receipt.json",
+                 root / "apptainer.conf"):
+        if path.parent == root and not os.path.lexists(path) and path.name != "owner.sh":
+            continue
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            reject("changed admission input: " + path.name)
+        inputs[str(path.relative_to(root))] = sha256(path)
+    return inputs
+
+
+def _check_inputs(rt, request, root):
+    owned = rt.disposable_owned_roots.get(request.invocation_id)
+    if (not owned or root.resolve(strict=True) != root or _source_id(root) != owned["root"]
+            or owned["inputs"] != _control_inputs(root)):
+        reject("changed admission inputs")
+    return owned["inputs"]
+
+
 def prepare_admission(rt, request):
     root = _root(rt, request)
     if rt.disposable_plans.pop(request.invocation_id, None) is not request:
@@ -483,9 +524,11 @@ def prepare_admission(rt, request):
             or owner.st_uid != os.getuid() or owner.st_mode & 0o077):
         reject("aliased or non-private control root")
     root.mkdir(mode=0o700)
-    rt.disposable_owned_roots[request.invocation_id] = _source_id(root)
+    owned = {"root": _source_id(root)}
+    rt.disposable_owned_roots[request.invocation_id] = owned
     try:
         _stage(rt, request, root)
+        owned["inputs"] = _control_inputs(root)
     except BaseException:
         # No native creation or launch has started at this point.
         remove_admission_root(rt, request, root)
@@ -544,8 +587,13 @@ def bind_docker_generated(rt, request, info):
     cid = info["Id"]
     if not re.fullmatch(r"[a-f0-9]{64}", cid):
         reject("invalid Docker container ID")
-    manifest = _root(rt, request) / "control/expected.tsv"
-    with manifest.open("a", encoding="utf-8") as stream:
+    root = _root(rt, request)
+    inputs = _check_inputs(rt, request, root)
+    manifest = root / "control/expected.tsv"
+    original = manifest.read_bytes()
+    if hashlib.sha256(original).hexdigest() != inputs["control/expected.tsv"]:
+        reject("changed admission manifest")
+    with StringIO() as stream:
         for field, name in (("HostsPath", "hosts"), ("HostnamePath", "hostname"),
                             ("ResolvConfPath", "resolv.conf")):
             path = info.get(field)
@@ -553,6 +601,64 @@ def bind_docker_generated(rt, request, info):
             if not _absolute(path) or not path.endswith(suffix):
                 reject("unconfirmed Docker-generated mount: " + name)
             _write_row(stream, "/etc/" + name, "rw", "engine", "-", "-", suffix)
+        extra = stream.getvalue().encode("utf-8")
+    with manifest.open("ab") as output:
+        output.write(extra)
+    inputs["control/expected.tsv"] = hashlib.sha256(original + extra).hexdigest()
+    _check_inputs(rt, request, root)
+
+
+def validate_mount_history(expected, lines, *, site_receipt=None, runtime_version=None):
+    """Cross-check saved modes and coverage. Only the live guard sees file IDs."""
+    targets = {}
+    for row in expected:
+        fields = row.split("\t")
+        if (len(fields) != 6 or not all(fields) or not _absolute(fields[0]) or fields[0] == "/"
+                or fields[0] in targets or fields[1] not in ("ro", "rw")):
+            reject("invalid recorded mount plan")
+        dest, mode, kind, source_id, filesystem, suffix = fields
+        if kind == "engine":
+            if (mode != "rw" or source_id != "-" or filesystem != "-"
+                    or not re.fullmatch(r"/containers/[0-9a-f]{64}/(hosts|hostname|resolv\.conf)", suffix)
+                    or dest != "/etc/" + suffix.rsplit("/", 1)[-1]):
+                reject("invalid Engine mount plan")
+        elif (kind not in ("private", "output", "group", "fixed", "runtime-interface")
+              or (mode == "ro") != (kind in ("fixed", "runtime-interface"))
+              or suffix != "-" or not re.fullmatch(r"[0-9]+:[0-9]+", source_id)):
+            reject("invalid recorded mount plan entry")
+        targets[dest] = (mode, kind, filesystem, suffix)
+    for dest, kind in (("/bpce", "private"), (SCRIPT, "fixed"), (CONTROL, "fixed"), (EVIDENCE, "private")):
+        if dest not in targets or targets[dest][1] != kind:
+            reject("incomplete invocation mount plan")
+    if site_receipt is not None:
+        declarations = _receipt_entries(site_receipt)
+        if site_receipt["runtime_version"] != runtime_version:
+            reject("site receipt runtime version differs from execution")
+        for dest, mount in declarations.items():
+            if targets.get(dest) != ("ro", "fixed", mount["fstype"], "-"):
+                reject("site receipt contradicts mount plan: " + dest)
+    seen = set()
+    for line in lines:
+        head, _, tail = line.partition(" - ")
+        pre, post = head.split(), tail.split()
+        if (len(pre) < 6 or len(post) < 3 or not re.fullmatch("[0-9]+", pre[0])
+                or not re.fullmatch("[0-9]+", pre[1]) or not re.fullmatch("[0-9]+:[0-9]+", pre[2])):
+            reject("invalid recorded mountinfo")
+        dest = _mount_path(pre[4])
+        flags = set(pre[5].split(",")) & {"ro", "rw"}
+        if not dest.startswith("/") or dest in seen or len(flags) != 1:
+            reject("invalid or stacked recorded mountinfo")
+        seen.add(dest)
+        mode = "ro" if "ro" in post[2].split(",") else flags.pop()
+        if dest == "/" and mode != "rw":
+            reject("read-only disposable root in mountinfo")
+        if dest in targets:
+            required, kind, fs, suffix = targets[dest]
+            if (required != mode or fs not in ("-", post[0])
+                    or (kind == "engine" and not _mount_path(pre[3]).endswith(suffix))):
+                reject("mountinfo contradicts the mount plan: " + dest)
+    if "/" not in seen or not set(targets) <= seen:
+        reject("missing planned targets in mountinfo")
 
 
 def _read_observation(observed, name, limit):
@@ -567,8 +673,7 @@ def finish_admission(rt, request, event):
     token = request.invocation_id
     root = _root(rt, request)
     event["admission"] = {"status": "failed", "scope": "managed-filesystem"}
-    if rt.disposable_owned_roots.get(token) != _source_id(root):
-        reject("changed invocation control root")
+    inputs = _check_inputs(rt, request, root)
     observed = root / "observed"
     raw = _read_observation(observed, "mountinfo", 16 * 1024 * 1024)
     path = rt.attempt / ("mounts-" + token + ".json")
@@ -590,8 +695,12 @@ def finish_admission(rt, request, event):
                            "mountinfo": raw.decode("utf-8", errors="backslashreplace").splitlines()})
         event["admission"].update(observed_mounts_file=path.name, observed_mounts_sha256=sha256(path))
         raise
-    manifest = root / "control/expected.tsv"
-    digest = sha256(manifest)
+    manifest = (root / "control/expected.tsv").read_bytes()
+    digest = hashlib.sha256(manifest).hexdigest()
+    if digest != inputs["control/expected.tsv"]:
+        reject("changed admission manifest")
+    expected = manifest.decode("utf-8").removesuffix("\n").split("\n")
+    validate_mount_history(expected, lines)
     receipt = root / "mount-receipt.json"
     profile = {}
     if "singularity_mount_policy" in rt.settings.get("backend_options", {}):
@@ -600,9 +709,10 @@ def finish_admission(rt, request, event):
                    "ce_host_groups": (root / "control/ce-host-groups").read_text().splitlines()}
     atomic_json(path, {**profile, "invocation_id": token, "mount_contract": "managed-storage-v1", "mount_plan_sha256": digest,
         "namespaces": namespaces, "mountinfo_sha256": observed_digest,
-        "expected_mounts": manifest.read_text().splitlines(), "mountinfo": lines,
-        "site_receipt": json.loads(receipt.read_bytes()) if receipt.exists() else None})
+        "expected_mounts": expected, "mountinfo": lines,
+        "site_receipt": strict_json(receipt.read_bytes()) if receipt.exists() else None})
     event["admission"] = {"status": "verified", "scope": "managed-filesystem",
+        "mount_contract": "managed-storage-v1",
         "mount_plan_sha256": digest, "observed_mounts_file": path.name,
         "observed_mounts_sha256": sha256(path)}
 
@@ -614,6 +724,8 @@ def _observed_namespaces(observed):
         if len(fields) != 2 or fields[0] in namespaces or not re.fullmatch(r"[0-9]+:[0-9]+", fields[1]):
             reject("invalid private namespace evidence")
         namespaces[fields[0]] = fields[1]
+    if len(set(namespaces.values())) != 3:
+        reject("incomplete or duplicate private namespace evidence")
     if (set(namespaces) != {"mnt", "ipc", "pid"}
             or any(value == _source_id(Path("/proc/self/ns", name)) for name, value in namespaces.items())):
         reject("missing or shared native namespace")
@@ -622,7 +734,7 @@ def _observed_namespaces(observed):
 
 def release_admission_root(rt, request, root, *, retain=False):
     if (root != _root(rt, request) or root.resolve(strict=True) != root
-            or _source_id(root) != rt.disposable_owned_roots.get(request.invocation_id)
+            or _source_id(root) != rt.disposable_owned_roots.get(request.invocation_id, {}).get("root")
             or any(path.is_relative_to(root) for path in _host_mounts())):
         reject("unconfirmed ownership or mount under invocation path")
     if not retain:

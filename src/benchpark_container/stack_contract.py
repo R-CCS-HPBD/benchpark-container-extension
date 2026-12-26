@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Portable, data-only Stack contract; no Catalog/source/YAML imports."""
 import re
-from .util import ValidationError, strict, check_no_secrets
+from .util import ValidationError, strict, check_no_secrets, direct_oci_reference
 from .resource_acquisition import _relative, valid_hash
 
 STACK_DIR = 'shared/container/software-stacks/'
@@ -25,6 +25,38 @@ def _versions(value):
     return value
 
 
+def _selected_component(name, item):
+    """Verify the recorded decision without re-running the solver on a worker."""
+    strict(item, ("required", "recommended", "default", "explicit", "selected", "origin"),
+           "requested component", ("required", "default", "selected", "origin"))
+    selected, origin = item["selected"], item["origin"]
+    explicit, recommendation = item.get("explicit"), item.get("recommended")
+    required = item["required"]
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", name)
+            or not isinstance(required, str)
+            or not isinstance(selected, str) or not selected.strip()
+            or not isinstance(item["default"], str) or not item["default"].strip()
+            or any(v is not None and (not isinstance(v, str) or not v.strip())
+                   for v in (recommendation, explicit))):
+        raise ValidationError("Invalid frozen component selection")
+    if explicit is not None:
+        coherent = origin == "user" and selected == explicit
+    elif origin == "benchmark":
+        coherent = selected == recommendation
+    elif origin == "stack":
+        coherent = selected == item["default"]
+    elif origin == "benchmark-requirement":
+        # SpecifierSet can reorder and de-duplicate the original constraints.
+        def terms(text):
+            return {re.sub(r"\s+", "", t) for t in text.split(",") if t.strip()}
+        coherent = bool(terms(required)) and terms(required) == terms(selected)
+    else:
+        coherent = False
+    if not coherent:
+        raise ValidationError("Inconsistent frozen component selection: " + name)
+    return selected
+
+
 def validate_frozen_stack(spec):
     """Portable validation; no source repository, YAML or network required."""
     value = spec['software_stack']
@@ -41,20 +73,21 @@ def validate_frozen_stack(spec):
         import json
         build = spec.get("image_build", {})
         components = value.get("components")
-        if not isinstance(components, dict) or not components or not build.get("resolve_script"):
-            raise ValidationError("Incomplete parameterized Stack request")
-        expected = {}
-        for name, item in components.items():
-            strict(item, ("required", "recommended", "default", "explicit", "selected", "origin"),
-                   "requested component", ("required", "default", "selected", "origin"))
-            expected[name] = item["selected"]
+        if (not isinstance(components, dict) or not components
+                or not isinstance(build, dict) or not build.get("resolve_script")
+                or {"versions", "version_file"} & value.keys()):
+            raise ValidationError("Incomplete or mixed parameterized Stack request")
+        expected = {name: _selected_component(name, item) for name, item in components.items()}
         argument = json.dumps(expected, sort_keys=True, separators=(",", ":"))
-        if build["environment"].get("STACK_COMPONENTS") != argument or not build["checks"] or any(
-                argv[-1] != argument for argv in build["checks"]):
+        checks, env = build.get("checks"), build.get("environment")
+        if (not isinstance(env, dict) or env.get("STACK_COMPONENTS") != argument
+                or not isinstance(checks, list) or not checks or any(
+                    not isinstance(argv, list) or not argv or argv[-1] != argument for argv in checks)):
             raise ValidationError("Component selection differs between build and checks")
     elif version == 4:
         base = spec.get('base', {})
-        if ({'version_file', 'versions'} & value.keys()
+        if (not isinstance(base, dict) or not isinstance(base.get("uri"), str)
+                or {'version_file', 'versions'} & value.keys()
                 or {'image_build', 'benchmark_image_build'} & spec.keys()
                 or not re.fullmatch(r'docker://[^\s@]+@sha256:[0-9a-f]{64}', base.get('uri', ''))
                 or value['prebuilt'] != {k: base.get(k) for k in ('uri', 'platform', 'accelerator', 'tools')}):
@@ -81,12 +114,31 @@ def validate_frozen_stack(spec):
         _relative(ref['resource'])
         if resources.get(ref['resource']) != valid_hash(ref['sha256']):
             raise ValidationError('Frozen definition is not bound to source resources: ' + key)
-    if not value['definition']['resource'].startswith(SOURCE_PREFIX + STACK_DIR):
+    if not re.fullmatch(re.escape(SOURCE_PREFIX + STACK_DIR) + r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.yaml",
+                        value['definition']['resource']):
         raise ValidationError('Invalid frozen Stack resource')
     recipe_resource = value['recipe']['resource']
-    if not recipe_resource.startswith(SOURCE_PREFIX + 'experiments/') or '/' + RECIPE_DIR not in recipe_resource or not recipe_resource.endswith('.yaml'):
+    prefix, separator, filename = recipe_resource.partition('/' + RECIPE_DIR)
+    if (not prefix.startswith(SOURCE_PREFIX + 'experiments/') or not separator
+            or '/' in filename or not filename.endswith('.yaml')):
         raise ValidationError('Invalid frozen Benchmark Recipe resource')
     base = spec.get('base', {})
+    if (not isinstance(base, dict) or not isinstance(base.get('uri'), str)
+            or not base['uri'].startswith('docker://')):
+        raise ValidationError('Frozen Software Stack has no matching fixed OS/build contract')
+    try:
+        direct_oci_reference(base)
+    except ValidationError as exc:
+        raise ValidationError("Invalid fixed OS/build reference in frozen Software Stack") from exc
+    if version != 4:
+        build = spec.get("image_build")
+        if not isinstance(build, dict) or not isinstance(build.get("files"), dict):
+            raise ValidationError("Frozen Software Stack has no matching fixed OS/build contract")
+        for rel, entry in build["files"].items():
+            if (not isinstance(rel, str) or not rel.startswith(STACK_DIR)
+                    or not isinstance(entry, dict) or not entry.get("sha256")
+                    or resources.get(SOURCE_PREFIX + rel) != entry["sha256"]):
+                raise ValidationError("Frozen Stack build file differs from source")
     if (base.get('release') != 'stack-' + value['definition']['sha256']
             or (version != 4 and 'image_build' not in spec) or 'image_publish' in spec
             or base.get('accelerator') != spec.get('runtime', {}).get('gpu')
@@ -98,7 +150,8 @@ def validate_frozen_stack(spec):
         raise ValidationError('Frozen recipe_files must be a mapping')
     for name, digest in value['recipe_files'].items():
         _relative(name)
-        if not name.startswith('inputs/resources/') or resources.get(name) != valid_hash(digest):
+        if (not name.startswith('inputs/resources/') or resources.get(name) != valid_hash(digest)
+                or resources.get(prefix + '/' + name.removeprefix('inputs/')) != digest):
             raise ValidationError('Frozen Benchmark Recipe resource mismatch: ' + name)
     if 'benchmark_image_build' in spec:
         build = spec['benchmark_image_build']

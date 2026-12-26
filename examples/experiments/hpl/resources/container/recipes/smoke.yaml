@@ -3,4 +3,4 @@ software_stack:
   definition: amd64-nvidia-hpc-benchmarks-26.11.yaml
   sha256: 006cb0f811312aff8d9cc2cbb29e03b00663c18413509909f415b931ef53e30a
 file_sha256:
-  resources/app/run_hpl.sh: 042d1823f107a6f108ac6c2aa1adef4947e0f1ff3add21769c9f6636abedb030
+  resources/app/run_hpl.sh: 0e8899db938ed62b28b0a04283f5ae95f14cb03015fb2c5fbd5321066d3806f5

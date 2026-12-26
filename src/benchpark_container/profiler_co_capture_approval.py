@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """Owner-side validation of composed capture approval requests."""
 import json
-import os
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
-from .util import ValidationError, identity
-from .profiler_interop import _file
+from .util import ValidationError, atomic_json, execution_environment, identity, strict_json
+from .profiler_interop import _file, _load
 from .profiler_co_capture import verify_composed_binding
 
 
 def _read(root, relative):
     try:
-        return json.loads(_file(root, relative).read_text())
+        return _load(_file(root, relative))
     except (OSError, ValueError) as exc:
         raise ValidationError("Invalid approval record: "+relative) from exc
 
@@ -28,7 +26,7 @@ def _read_request(prepared, spec, *, allow_existing_response=False):
     if path != attempt/channel/"launch.json" or path.resolve()!=path:
         raise ValidationError("Invalid Owner launch location")
     if (identity(launch)!=prepared["launch_sha256"]
-            or _read(attempt,channel+"launch.json")!=launch
+            or identity(_read(attempt,channel+"launch.json")) != prepared["launch_sha256"]
             or identity(launch["jobs"])!=launch["jobs_sha256"]):
         raise ValidationError("Owner launch binding changed")
 
@@ -53,7 +51,7 @@ def _read_request(prepared, spec, *, allow_existing_response=False):
         return None
 
     for cid,job in launch["jobs"].items():
-        if _read(attempt,f"profiler-prepared/{cid}/job.json")!=job:
+        if identity(_read(attempt,f"profiler-prepared/{cid}/job.json")) != identity(job):
             raise ValidationError("Prepared capture job changed")
 
     request = _read(attempt,prefix+"owner_approval_request.json")
@@ -64,7 +62,7 @@ def _read_request(prepared, spec, *, allow_existing_response=False):
         "launch_sha256":prepared["launch_sha256"],
         "jobs_sha256":launch["jobs_sha256"],
         "plan_sha256":identity(plan)}
-    if request != expected:
+    if identity(request) != identity(expected):
         raise ValidationError("Approval request binding mismatch")
 
     return request,plan,response
@@ -74,11 +72,11 @@ def _validate_local_plan(plan, launch, layout, spec):
     fields = {"schema_version","kind","state","jobs_sha256",
               "layout","resources","capabilities","native_plan",
               "max_local_workload_invocations","lifecycle"}
-    if (set(plan)!=fields or plan["schema_version"]!=1
+    if (set(plan)!=fields or type(plan["schema_version"]) is not int or plan["schema_version"]!=1
             or plan["kind"]!="benchpark-profiler-local-co-capture-plan"
             or plan["state"]!="LOCAL_CANDIDATE"
             or plan["jobs_sha256"]!=launch["jobs_sha256"]
-            or plan["layout"]!=layout
+            or identity(plan["layout"]) != identity(layout)
             or type(plan["max_local_workload_invocations"]) is not int
             or plan["max_local_workload_invocations"]!=1
             or plan["lifecycle"]!=["probe","lock","approve","passive-start",
@@ -95,22 +93,24 @@ def _validate_local_plan(plan, launch, layout, spec):
     allocation={k:ctx[k] for k in fields}
     expected=_gpu_capture_context(
         vendor,None if vendor=="none" else allocation)
-    if allocation!=expected:
+    if identity(allocation) != identity(expected):
         raise ValidationError("Owner allocation differs")
     for job in launch["jobs"].values():
-        if {k:job["context"][k] for k in fields}!=expected:
+        if identity({k:job["context"][k] for k in fields}) != identity(expected):
             raise ValidationError("Composed allocation differs between captures")
 
-    if set(plan["capabilities"])!=set(launch["jobs"]):
+    if not isinstance(plan["capabilities"], dict) or set(plan["capabilities"])!=set(launch["jobs"]):
         raise ValidationError("Unexpected capability scope")
     for cap in plan["capabilities"].values():
-        hw=cap.get("hardware",{})
+        if not isinstance(cap, dict) or not isinstance(cap.get("hardware"), dict):
+            raise ValidationError("Invalid hardware capability scope")
+        hw = cap["hardware"]
         if hw.get("vendor")=="none":
             if hw.get("gpu_devices")!=[]:
                 raise ValidationError("Unexpected CPU probe devices")
         elif (vendor=="none" or hw.get("vendor")!=vendor
                 or hw.get("gpu_status")!="AVAILABLE"
-                or len(hw.get("gpu_devices",[]))!=1):
+                or not isinstance(hw.get("gpu_devices"), list) or len(hw["gpu_devices"])!=1):
             raise ValidationError("GPU probe outside Owner admission")
 
 
@@ -119,7 +119,7 @@ def _validate_workload(plan, launch):
     job = launch["jobs"][launch["primary_capture_id"]]
     ctx = job["context"]
     command = job["command"]
-    if job["api_version"]!=2 or command["kind"]!="script":
+    if type(job["api_version"]) is not int or job["api_version"]!=2 or command["kind"]!="script":
         raise ValidationError("Owner script binding required")
 
     script = str(PurePosixPath(job["owner_resource_root"])/command["path"])
@@ -131,6 +131,8 @@ def _validate_workload(plan, launch):
 
     native = plan["native_plan"]
     gpu=bool(ctx.get("allocated_hip_uuids") or ctx.get("allocated_cuda_uuids"))
+    if not isinstance(native, dict):
+        raise ValidationError("Native launch environment differs")
     argv=native.get("argv")
     if not isinstance(argv,list) or native.get("env")!={}:
         raise ValidationError("Native launch environment differs")
@@ -147,7 +149,7 @@ sys.path.insert(0,sys.argv[1])
 from benchpark_profiler.co_capture_resources import resolve_co_capture_resources
 from benchpark_profiler.co_capture_runtime import (
     approve_co_capture_plan,validate_local_gpu_launch)
-from benchpark_profiler.common import fail
+from benchpark_profiler.common import digest, fail
 x=json.load(sys.stdin)
 launch,plan,policy=x["launch"],x["plan"],x["policy"]
 resources=resolve_co_capture_resources(
@@ -157,7 +159,7 @@ resources=resolve_co_capture_resources(
     primary_capture_id=launch["primary_capture_id"],
     capabilities=plan["capabilities"],
     context=launch["jobs"][launch["primary_capture_id"]]["context"])
-if resources!=plan["resources"]:
+if digest(resources) != digest(plan["resources"]):
     fail("PLAN_MISMATCH","Resource candidate differs")
 validate_local_gpu_launch(
     sys.argv[2],plan["layout"],launch["jobs"],
@@ -183,11 +185,14 @@ def _resolve_approval(selection, launch, plan, policy, *, timeout=60):
         [sys.executable,"-I","-S","-B","-c",_CHECK_RESOURCES,
          str(worker),str(selection)],
         input=json.dumps({"launch":launch,"plan":plan,"policy":policy}),
-        capture_output=True,text=True,timeout=timeout)
+        env=execution_environment(), capture_output=True,text=True,timeout=timeout)
     if result.returncode:
         raise ValidationError("Composed resource verification failed: "+
                               result.stderr[-2000:])
-    response=json.loads(result.stdout)
+    try:
+        response = strict_json(result.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid approval decision") from exc
     if response=={"decision":"DENIED"}:
         return response
 
@@ -197,22 +202,9 @@ def _resolve_approval(selection, launch, plan, policy, *, timeout=60):
         "jobs_sha256":launch["jobs_sha256"],
         "max_local_workload_invocations":1,
         "allow_overlapping_system":policy["allow_overlapping_system"]}
-    if response!={"decision":"APPROVED","approval":expected}:
+    if identity(response) != identity({"decision":"APPROVED","approval":expected}):
         raise ValidationError("Approval contract differs")
     return response
-
-
-def _publish_once(path, value):
-    fd,name=tempfile.mkstemp(prefix=".owner-response-",dir=path.parent)
-    try:
-        with os.fdopen(fd,"w",encoding="utf-8") as stream:
-            json.dump(value,stream,sort_keys=True,separators=(",",":"))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.link(name,path)
-    finally:
-        os.unlink(name)
 
 
 def _remaining(deadline, cancelled):
@@ -257,8 +249,17 @@ def poll_co_capture_approval(prepared, spec, resources, *,
         response["approval"]=decision["approval"]
         response["approval_sha256"]=identity(decision["approval"])
 
+    # Resource verification can run for seconds. Never acknowledge a
+    # different request, plan or prepared job that arrived during that time.
+    current = _read_request(prepared, spec)
+    if (current is None or current[2] != path or identity(current[0]) != identity(request)
+            or identity(current[1]) != identity(plan)):
+        raise ValidationError("Approval request changed during verification")
     _remaining(deadline,cancelled)
-    _publish_once(path,response)
+    try:
+        atomic_json(path, response)
+    except FileExistsError as exc:
+        raise ValidationError("Approval response already exists") from exc
     return {"decision":response["decision"],
             "request_sha256":identity(request),
             "response_sha256":identity(response)}

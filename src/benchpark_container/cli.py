@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read/export per-attempt CER. Never guess a missing run's actual conditions."""
 import json
+import os
 from pathlib import Path
-from .util import identity, atomic_json, ValidationError, sha256
+from .cer.validation import (decode_json as _decode_json, validate_record as _validate_record,
+                             validate_final as _validate_final, verify_recorded_files)
+from .util import ValidationError, atomic_json, json_bytes
 
 
 def command_descriptor():
@@ -30,67 +33,11 @@ def load_record(path):
         path = path / ("cer.json" if (path / "cer.json").is_file() else "started.json")
     text = path.read_text(encoding="utf-8")
     if path.suffix in (".yaml", ".yml"):
-        import yaml
-        data = yaml.safe_load(text)
-        # No silent promotion to the new schema or claim of equivalent provenance.
-        from .cer.legacy import ContainerExecutionRecord
-        ContainerExecutionRecord.from_dict(data)
+        # Preserve the original v1 fields. No promotion or v2 evidence claim.
+        from .cer.legacy import read_legacy_yaml
+        data, _ = read_legacy_yaml(text)
         return {"schema": "legacy", "record": data}
-    data = json.loads(text)
-    if data.get("schema_version") != 2:
-        raise ValidationError("Unknown CER schema")
-    required = {"kind", "run_id", "attempt_id", "condition_id", "resolved", "observed", "result", "status"}
-    if required - set(data) or data["kind"] != "benchpark-container-execution-record":
-        raise ValidationError("Incomplete/unknown CER structure")
-    if "record_sha256" in data:
-        body = dict(data); h = body.pop("record_sha256")
-        if identity(body) != h:
-            raise ValidationError("CER record checksum mismatch")
-    elif data.get("status") not in ("RUNNING",):
-        raise ValidationError("Unsealed final CER")
-    from .environment_snapshot import validate_environment_binding
-    validate_environment_binding(data["resolved"].get("base", {}))
-    from .setup_environment import verify_cer_prepared
-    verify_cer_prepared(data)
-    return data
-
-
-def verify_recorded_files(record_path, data):
-    """Verify bytes named by files[] inside a sealed schema-v2 CER attempt."""
-    path=Path(record_path)
-    if path.is_dir():
-        path=path / ("cer.json" if (path / "cer.json").is_file() else "started.json")
-    root=path.parent.resolve()
-    # One validator for CER collection and verification: includes Symlink hops.
-    from .cer.evidence import validate_files, validate_directory_symlinks
-    files = data.get("files") or {}
-    validate_files(root, files)
-    validate_directory_symlinks(root, data.get("observed", {}))
-    for rel, meta in files.items():
-        if "executable" in meta:
-            target = (root / rel).resolve(strict=True)
-            if bool(target.stat().st_mode & 0o111) != meta["executable"]:
-                raise ValidationError("CER recorded executable mode mismatch: " + rel)
-    checked = len(files)
-    reference = data.get("observed", {}).get("prepared_environment")
-    if reference:
-        from .setup_environment import _validate_record
-        prepared_path = root / reference["record"]
-        prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
-        _validate_record(prepared, data["resolved"])
-        if (prepared["record_sha256"] != reference["record_sha256"]
-                or prepared["lock_sha256"] != reference["lock_sha256"]):
-            raise ValidationError("CER prepared environment reference mismatch")
-        from .disposable_inputs import is_disposable, verify_archived_environment
-        if is_disposable(data["resolved"]) and data.get("status") == "COMPLETED":
-            verify_archived_environment(root, data, prepared)
-        if reference.get("evidence_root") != "source-evidence/prepared-environment":
-            raise ValidationError("CER prepared evidence root mismatch")
-        for rel, expected in prepared["files"].items():
-            kept = data["files"].get(reference["evidence_root"] + "/" + rel)
-            if kept is None or any(kept.get(k) != v for k, v in expected.items()):
-                raise ValidationError("CER lacks original preparation evidence: " + rel)
-    return checked
+    return _validate_record(_decode_json(text))
 
 
 def differences(left, right, path=""):
@@ -98,32 +45,64 @@ def differences(left, right, path=""):
         result = []
         for key in sorted(set(left) | set(right)):
             if key not in left or key not in right:
-                result.append({"path": path + "/" + key, "left": left.get(key), "right": right.get(key)})
+                item = {"path": path + "/" + key, "left": left.get(key), "right": right.get(key)}
+                if item["left"] is None and item["right"] is None:
+                    item["missing"] = "left" if key not in left else "right"
+                result.append(item)
             else:
                 result += differences(left[key], right[key], path + "/" + key)
         return result
-    return [] if left == right else [{"path": path, "left": left, "right": right}]
+    return [] if json_bytes(left) == json_bytes(right) else [{"path": path, "left": left, "right": right}]
+
+
+def _list_attempts(root):
+    """A group owns containers, an attempt owns all of its application outputs."""
+    def unreadable(error):
+        raise error
+
+    for base, dirs, files in os.walk(root, onerror=unreadable):
+        dirs.sort()
+        if "started.json" not in files and "started.json" not in dirs:
+            continue
+        # Use the same directory snapshot for selection, status and displayed path.
+        final = "cer.json" in files or "cer.json" in dirs
+        path = Path(base) / ("cer.json" if final else "started.json")
+        try:
+            if path.is_symlink():
+                raise ValidationError("Symlink in CER path")
+            if not path.is_file():
+                raise ValidationError("Not a regular CER file")
+            data = _decode_json(path.read_text(encoding="utf-8"))
+            if (not final and isinstance(data, dict)
+                    and data.get("kind") == "benchpark-execution-group"):
+                if (type(data.get("schema_version")) is not int or data["schema_version"] != 1
+                        or data.get("attempt_id") != path.parent.name or data.get("status") != "RUNNING"):
+                    raise ValidationError("Invalid execution group start")
+                dirs[:] = [d for d in dirs if d == "containers"]
+                continue
+            dirs.clear()
+            record = _validate_record(data)
+            if final == (record["status"] == "RUNNING"):
+                raise ValidationError("CER status inconsistent with record path")
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValidationError(f"{path}: {exc}") from exc
+        yield {"path": str(path), "run_id": record["run_id"], "condition_id": record["condition_id"],
+               "status": record["status"] if final else "INCOMPLETE"}
 
 
 def command(args):
     try:
         action = args.cer_action
         if action == "list":
-            paths = sorted(args.root.rglob("started.json"))
-            result = []
-            for path in paths:
-                target = path.parent / "cer.json"
-                record = load_record(target if target.exists() else path)
-                result.append({"path": str(target if target.exists() else path),
-                    "run_id": record["run_id"], "condition_id": record["condition_id"],
-                    "status": record["status"] if target.exists() else "INCOMPLETE"})
+            result = list(_list_attempts(args.root))
         elif action == "diff":
             left, right = load_record(args.left), load_record(args.right)
             result = {"differences": differences(left, right), "equivalence": "not-classified"}
             if getattr(args, "require_same_effective_environment", False):
-                from .disposable_inputs import require_same_effective_environment
+                from .disposable_inputs import require_completed_disposable, require_same_effective_environment
                 for path, record in ((args.left, left), (args.right, right)):
-                    verify_recorded_files(path, record)
+                    require_completed_disposable(record)
+                    _validate_final(path, record)
                 result["managed_effective_environment_sha256"] = require_same_effective_environment(left, right)
         else:
             result = load_record(args.record)
@@ -132,9 +111,15 @@ def command(args):
                 result = {"exported": str(args.output), "source_unchanged": True}
             elif action == "validate":
                 legacy = result.get("schema") == "legacy"
-                checked = None if legacy else verify_recorded_files(args.record, result)
+                checked, permission = _validate_final(args.record, result)
+                from .measurement import adoption
+                measurement = adoption(args.record, result)
                 result = {"valid_record_structure": True, "scientific_equivalence": "not-assessed",
-                          "legacy": legacy, "recorded_files_verified": checked}
+                          "measurement_adoption": measurement,
+                          "legacy": legacy, "recorded_files_verified": checked,
+                          "execution_status": result.get("status")}
+                if permission is not None:
+                    result["profiler_report_permission"] = permission
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
     except (ValueError, OSError, KeyError) as e:

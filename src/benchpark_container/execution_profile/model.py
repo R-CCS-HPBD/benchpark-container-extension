@@ -12,9 +12,10 @@ from .common import (NAME, REVISION, SECRET, ProfileError, absolute, allowed_pat
 
 PROTECTED_ENV = {
     "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ZE_AFFINITY_MASK",
+    "NVIDIA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL", "HOME", "TMPDIR", "TMP", "TEMP",
     "LD_PRELOAD", "LD_AUDIT", "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "ENV", "IFS",
 }
-PROTECTED_PREFIX = ("BPCE_", "OMPI_", "PMIX_", "PRTE_", "PMI_", "SLURM_", "PBS_", "PALS_", "SSH_")
+PROTECTED_PREFIX = ("APPTAINERENV_", "SINGULARITYENV_", "BPCE_", "OMPI_", "PMIX_", "PRTE_", "PMI_", "SLURM_", "PBS_", "PALS_", "SSH_")
 
 
 def host_fingerprint() -> dict:
@@ -47,9 +48,9 @@ def validate_policy(policy: dict) -> dict:
     roots = policy["allowed_roots"]
     need(type(roots) is list and roots, "Missing permitted roots")
     for p in roots:
-        need(str(absolute(p)) != "/", "Approving filesystem root is not supported")
+        need(bool(absolute(p).resolve().name), "Approving filesystem root is not supported")
     need(type(policy["runtimes"]) is list and policy["runtimes"] and
-         set(policy["runtimes"]) <= {"apptainer", "singularity", "docker"}, "Unknown runtime")
+         all(r in ("apptainer", "singularity", "docker") for r in policy["runtimes"]), "Unknown runtime")
     need(type(policy["host_environment_names"]) is list, "host environment names")
     for name in policy["host_environment_names"]:
         validate_env_name(name)
@@ -71,7 +72,7 @@ def _files(entries: Any, label: str, policy: dict, optional_hash: bool = False) 
         strict(item, {"id", "path", "sha256", "executable"}, label)
         need(type(item["id"]) is str and NAME.fullmatch(item["id"]) and item["id"] not in result,
              label + ": duplicate/invalid file id")
-        p = allowed_path(item["path"], policy["allowed_roots"])
+        p = allowed_path(absolute(item["path"]), policy["allowed_roots"])
         need(str(p) not in seen_paths, label + ": duplicate real path")
         seen_paths.add(str(p))
         need(type(item["executable"]) is bool, label + ": executable must be bool")
@@ -144,12 +145,13 @@ def validate_profile(profile: dict, policy: dict, *, approve: bool = True, check
                 fields.append(field)
     except ValueError as exc:
         raise ProfileError("Invalid launcher template") from exc
-    need(fields.count("launcher") == 1 and template.startswith("{launcher}"), "Prefix must start with pinned launcher")
+    need(fields.count("launcher") == 1 and re.match(r"\{launcher\}(?:[ \t]|$)", template), "Prefix must start with pinned launcher")
     prep = strict(profile["preparation"], {"kind", "inputs", "outputs", "commands", "timeout_seconds"}, "preparation")
     need(prep["kind"] in ("external", "command"), "Use existing external software or approved command recipe")
     inputs = _files(prep["inputs"], "inputs", policy)
     outputs = _files(prep["outputs"], "outputs", policy, optional_hash=prep["kind"] == "command")
-    need(launch["executable_id"] in outputs and outputs[launch["executable_id"]]["executable"], "Launcher output missing")
+    need(type(launch["executable_id"]) is str and launch["executable_id"] in outputs and
+         outputs[launch["executable_id"]]["executable"], "Launcher output missing")
     need(type(prep["timeout_seconds"]) is int and 1 <= prep["timeout_seconds"] <= 86400, "Preparation timeout")
     need(type(prep["commands"]) is list and len(prep["commands"]) <= 16, "commands")
     if prep["kind"] == "external":
@@ -165,16 +167,20 @@ def validate_profile(profile: dict, policy: dict, *, approve: bool = True, check
     need(type(hostenv) is dict, "Host environment")
     for k, v in hostenv.items():
         validate_env_name(k)
+        need(k not in rankenv.values(), "Host environment conflicts with rank binding: " + k)
         need(k in policy["host_environment_names"], "Host environment not allowed: " + k)
         need(type(v) is str and v and not any(c in v for c in "\x00\n\r"), "Environment value")
         if k in ("PATH", "LD_LIBRARY_PATH"):
             for part in v.split(":"):
                 allowed_path(part, policy["allowed_roots"])
     need(type(profile["required_binds"]) is list, "required_binds")
+    targets = set()
     for bind in profile["required_binds"]:
         strict(bind, {"source", "target", "readonly"}, "host bind")
-        source = allowed_path(bind["source"], policy["allowed_roots"])
+        source = allowed_path(absolute(bind["source"]), policy["allowed_roots"])
         target = absolute(bind["target"])
+        need(target not in targets, "Duplicate host bind target")
+        targets.add(target)
         need(str(target) not in ("/", "/usr", "/usr/lib", "/lib", "/proc", "/sys", "/dev"), "Broad host bind forbidden")
         need(bind["readonly"] is True, "Host library bind must be readonly")
         need(any(Path(i["path"]).resolve() == source or source in Path(i["path"]).resolve().parents

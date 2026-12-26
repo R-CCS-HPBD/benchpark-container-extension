@@ -5,7 +5,6 @@ No provider discovery or runtime/session behavior changes. Import, factory and
 collect all run in the child; the parent accepts only bounded JSON and files.
 """
 from __future__ import annotations
-import dataclasses
 import hashlib
 import importlib
 import json
@@ -14,26 +13,13 @@ from pathlib import Path
 import sys
 
 from .bounded import run_bounded
+from ...util import strict_json
 from .publication import (MAX_FILE_BYTES, MAX_BATCH_BYTES, MAX_FILES,
-                          atomic_new, read_regular)
+                          atomic_new, encode_result, read_regular)
 
 PROTOCOL_VERSION = 1
 EXTERNAL_TIMEOUT_SECONDS = 10.0
 MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
-
-
-def _unique(pairs):
-    out = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError('Duplicate key in collector protocol')
-        out[k] = v
-    return out
-
-
-def _json(raw):
-    return json.loads(raw, object_pairs_hook=_unique,
-                      parse_constant=lambda x: (_ for _ in ()).throw(ValueError('Nonfinite JSON')))
 
 
 def _import_location():
@@ -47,13 +33,13 @@ def _import_location():
 
 
 def execute_external(descriptor, ctx, record, control_dir):
-    from .base import CollectorResult
+    from .base import CollectorResult, visibility
     from ...providers import validate_descriptors
     validate_descriptors([descriptor])
-    control_dir = Path(control_dir)
+    control_dir = Path(control_dir).resolve(strict=True)
     request_path, response_path = control_dir/'request.json', control_dir/'response.json'
     request = {'protocol_version': PROTOCOL_VERSION, 'descriptor': descriptor,
-               'attempt': str(ctx.attempt), 'env': dict(ctx.env), 'record': record,
+               'attempt': str(ctx.attempt), 'env': visibility(ctx.env), 'record': record,
                'capture_phase': ctx.capture_phase,
                'max_evidence_bytes': ctx.max_evidence_bytes}
     payload = json.dumps(request, sort_keys=True, allow_nan=False).encode()
@@ -64,9 +50,9 @@ def execute_external(descriptor, ctx, record, control_dir):
     bootstrap = ('import sys,importlib;sys.path.insert(0,sys.argv[1]);'
                  'm=importlib.import_module(sys.argv[2]);'
                  'm.child_main(sys.argv[3],sys.argv[4])')
-    env = dict(ctx.env)
-    env.pop('PYTHONPATH', None)
-    env.pop('PYTHONHOME', None)
+    scratch = str(control_dir)
+    env = dict(request['env'], PATH=os.environ.get('PATH', os.defpath),
+               HOME=scratch, TMPDIR=scratch, XDG_CACHE_HOME=scratch)
     cp = run_bounded([sys.executable, '-I', '-S', '-c', bootstrap,
           str(location), package+'.cer.collectors.isolated',
           str(request_path), str(response_path)], EXTERNAL_TIMEOUT_SECONDS,
@@ -91,14 +77,15 @@ def execute_external(descriptor, ctx, record, control_dir):
         return CollectorResult(descriptor['name'], 'partial', errors=[
             'External collector '+cp.outcome+' exit='+str(cp.returncode)]), receipt
     try:
-        data = _json(read_regular(response_path))
-        if not isinstance(data, dict) or set(data) != {'protocol_version', 'result'} or data['protocol_version'] != 1:
+        data = strict_json(read_regular(response_path))
+        if (not isinstance(data, dict) or set(data) != {'protocol_version', 'result'}
+                or type(data["protocol_version"]) is not int or data["protocol_version"] != PROTOCOL_VERSION):
             raise ValueError('Collector protocol mismatch')
         result = data['result']
         if not isinstance(result, dict) or set(result) != {'name','status','observed','files','errors'}:
             raise ValueError('Invalid collector result envelope')
         return CollectorResult(**result), receipt
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         receipt['outcome'] = 'invalid-result'
         return CollectorResult(descriptor['name'], 'partial', errors=[
             'External collector invalid result: '+type(exc).__name__]), receipt
@@ -115,8 +102,9 @@ def child_main(request_path, response_path):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_BATCH_BYTES, MAX_BATCH_BYTES))
-    request = _json(read_regular(Path(request_path), MAX_BATCH_BYTES))
-    if request['protocol_version'] != PROTOCOL_VERSION:
+    request = strict_json(read_regular(Path(request_path), MAX_BATCH_BYTES))
+    if (not isinstance(request, dict) or type(request.get("protocol_version")) is not int
+            or request["protocol_version"] != PROTOCOL_VERSION):
         raise ValueError('Unsupported collector IPC version')
     from ...providers import load_provider
     from .base import CollectorContext, CollectorResult, CommandRunner
@@ -125,8 +113,5 @@ def child_main(request_path, response_path):
     result = load_provider(request['descriptor'])(ctx, request['record'], CommandRunner(owns_process_group=False))
     if not isinstance(result, CollectorResult):
         raise ValueError('Provider did not return CollectorResult')
-    body = {'protocol_version': PROTOCOL_VERSION, 'result': dataclasses.asdict(result)}
-    raw = json.dumps(body, sort_keys=True, allow_nan=False).encode()
-    if len(raw) > MAX_FILE_BYTES:
-        raise ValueError('Collector result JSON exceeds budget')
-    atomic_new(Path(response_path), raw)
+    body = {'protocol_version': PROTOCOL_VERSION, 'result': vars(result)}
+    atomic_new(Path(response_path), encode_result(body))

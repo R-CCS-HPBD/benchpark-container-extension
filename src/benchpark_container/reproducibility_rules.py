@@ -79,6 +79,70 @@ def validate_model_artifacts(artifacts, variants=None):
     return results
 
 
+def _distribution_name(value, code):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", value):
+        raise ReproducibilityError(code, "Invalid distribution name")
+    return canonical(value)
+
+
+def _version(value):
+    # Common Base metadata can contain vendor versions. The pip resolver
+    # owns PEP 440 semantics, but an empty value or a range is never a pin.
+    return isinstance(value, str) and bool(re.fullmatch(r"[^<>,~=*\s\x00]+", value))
+
+
+def _unique(mapping, name, code):
+    key = _distribution_name(name, code)
+    if key in mapping:
+        raise ReproducibilityError(code, "Duplicate distribution after name normalization", package=key)
+    return key
+
+
+def pin_inventory(pins):
+    code = "PIN_MAP_SCHEMA"
+    if not isinstance(pins, dict) or any(
+            not isinstance(v, (list, tuple)) or not v or not all(map(_version, v))
+            for v in pins.values()):
+        raise ReproducibilityError(code, "Pins must map names to nonempty arrays of exact version strings")
+    result = {}
+    for k, versions in pins.items():
+        result[_unique(result, k, code)] = list(versions)
+    return result
+
+
+def base_inventory(base):
+    code = "BASE_INVENTORY_SCHEMA"
+    if not isinstance(base, dict) or not all(map(_version, base.values())):
+        raise ReproducibilityError(code, "Base packages must map names to version strings")
+    result = {}
+    for k, version in base.items():
+        result[_unique(result, k, code)] = version
+    return result
+
+
+def protected_names(names):
+    code = "PROTECTED_PACKAGES_SCHEMA"
+    if not isinstance(names, (dict, set, list, tuple, frozenset)):
+        raise ReproducibilityError(code, "Expected protected distribution names")
+    result = set()
+    for k in names:
+        result.add(_unique(result, k, code))
+    return result
+
+
+def distribution_inventory(items, *, report=False):
+    code = "PIP_REPORT_METADATA" if report else "LAYER_INVENTORY_SCHEMA"
+    if not isinstance(items, (tuple, list)):
+        raise ReproducibilityError(code, "Expected a distribution inventory")
+    result = {}
+    for item in items:
+        row = item.get("metadata") if report and isinstance(item, dict) else item
+        if not isinstance(row, dict) or not _version(row.get("version")):
+            raise ReproducibilityError(code, "Invalid distribution name or version")
+        result[_unique(result, row.get("name"), code)] = row["version"]
+    return result
+
+
 def validate_additions(report, pins, base_packages=None, protected=(), version_equal=None):
     """Inspect pip's actual target-environment solve BEFORE installation.
 
@@ -87,26 +151,16 @@ def validate_additions(report, pins, base_packages=None, protected=(), version_e
     The caller can supply the packaging.version equality function from its
     fixed validation tool. No dependency solver is reimplemented here.
     """
-    if report.get("version") != "1" or not isinstance(report.get("install"), list):
+    if (not isinstance(report, dict) or report.get("version") != "1"
+            or not isinstance(report.get("install"), list)):
         raise ReproducibilityError("PIP_REPORT_SCHEMA", "Expected pip installation report version 1")
-    if not isinstance(pins, dict) or any(
-            not isinstance(k, str) or not isinstance(v, (list, tuple))
-            or not v or any(not isinstance(item, str) for item in v)
-            for k, v in pins.items()):
-        raise ReproducibilityError("PIN_MAP_SCHEMA", "Pins must map names to nonempty arrays of exact version strings")
-    if base_packages is not None and (not isinstance(base_packages, dict)
-            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in base_packages.items())):
-        raise ReproducibilityError("BASE_INVENTORY_SCHEMA", "Base packages must map names to version strings")
+    pins = pin_inventory(pins)
+    base = base_inventory({} if base_packages is None else base_packages)
+    protected = protected_names(protected)
+    resolved = distribution_inventory(report["install"], report=True)
     equal = version_equal or (lambda a, b: a == b)
-    base = {canonical(k): str(v) for k, v in (base_packages or {}).items()}
-    pins = {canonical(k): [str(x) for x in v] for k, v in pins.items()}
-    protected = {canonical(n) for n in protected}
     changes = []
-    for item in report["install"]:
-        metadata = item.get("metadata", {})
-        if not isinstance(metadata.get("name"), str) or not isinstance(metadata.get("version"), str):
-            raise ReproducibilityError("PIP_REPORT_METADATA", "pip report item has no package name/version")
-        name, version = canonical(metadata["name"]), metadata["version"]
+    for name, version in resolved.items():
         old = base.get(name)
         if old is not None and not equal(old, version):
             changes.append({"name": name, "base_version": old, "requested_version": version})
@@ -115,9 +169,7 @@ def validate_additions(report, pins, base_packages=None, protected=(), version_e
         raise ReproducibilityError("BASE_VERSION_CONFLICT",
             "Additional requirements would replace/shadow Base packages: " + description,
             conflicts=changes)
-    for item in report["install"]:
-        metadata = item["metadata"]
-        name, version = canonical(metadata["name"]), metadata["version"]
+    for name, version in resolved.items():
         if name in protected:
             raise ReproducibilityError("EXPLICIT_PROTECTED_PACKAGE",
                 "Installation would replace/shadow protected Base package: " + name, package=name)

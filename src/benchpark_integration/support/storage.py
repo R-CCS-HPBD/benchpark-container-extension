@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Frozen resources and workspace preservation; independent of plugin policy."""
-import json
 import os
 from pathlib import Path
 import shutil
-from benchpark_integration.api import API_VERSION, ExtensionError, digest, plain
-from .io import STATE_DIR, SNAPSHOT, file_hash, relative_path, contained, write_new_json
+from benchpark_integration.api import API_VERSION, ExtensionError, digest
+from .frozen import verify_manifest
+from .io import present, STATE_DIR, SNAPSHOT, file_hash, relative_path, contained, write_new_json
 from .generation import contributions, validate_contributions
 
 def publish_experiment(values, destdir, system_dir, upstream_root=None):
@@ -27,7 +27,7 @@ def publish_experiment(values, destdir, system_dir, upstream_root=None):
         path.chmod(0o555 if r.executable else 0o444)
         if file_hash(path) != r.sha256:
             raise ExtensionError("Input changed while copying: " + r.target)
-        files.append({"path": str(path.relative_to(state)), "sha256": file_hash(path)})
+        files.append({"path": str(path.relative_to(state)), "sha256": r.sha256})
     for c in values:
         plan = state / "plans" / (c.owner + ".json")
         write_new_json(plan, c.payload)
@@ -84,27 +84,12 @@ def publish_experiment(values, destdir, system_dir, upstream_root=None):
         manifest["application_repositories"] = application_repositories
     write_new_json(state / "manifest.json", manifest)
 
-def verify_manifest(source):
-    path = Path(source) / STATE_DIR / "manifest.json"
-    if not path.is_file():
-        return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema_version") not in (1, 2, 3) or data.get("overwrite_policy") != "fail":
-        raise ExtensionError("Unknown extension manifest schema/policy")
-    for item in data["files"]:
-        resource = contained(path.parent, item["path"])
-        if resource.is_symlink() or not resource.is_file() or file_hash(resource) != item["sha256"]:
-            raise ExtensionError("Fixed input changed or missing: " + str(resource))
-    if file_hash(Path(source) / "ramble.yaml") != data["config_sha256"]:
-        raise ExtensionError("Initialized ramble.yaml changed; create a new experiment")
-    return data
-
 def guard_workspace(source, output):
     """Must run before upstream setup deletes an existing workspace."""
-    m = verify_manifest(source)
+    m = _stageable(verify_manifest(source))
     out = Path(output)
-    existing = out / "workspace" / STATE_DIR / "manifest.json"
-    if (m or existing.exists()) and (out.exists() or out.is_symlink()):
+    existing = out / "workspace" / STATE_DIR
+    if present(out) and (m or present(existing)):
         raise ExtensionError("Refusing to replace protected workspace: " + str(out))
     if m:
         src = Path(source).resolve()
@@ -113,33 +98,50 @@ def guard_workspace(source, output):
             raise ExtensionError("Source/workspace paths must not contain each other")
     return m
 
-def _fixed_config_tree(source, target, include_fn):
-    source, target = Path(source), Path(target)
-    for parent, dirs, files in os.walk(source):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for name in files:
-            if not include_fn(name):
-                continue
-            src = Path(parent) / name
-            dst = target / src.relative_to(source)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists() or dst.is_symlink():
-                if file_hash(src) == file_hash(dst):
-                    continue
-                raise ExtensionError("Workspace config collision: " + str(dst))
-            shutil.copyfile(src, dst)
+def _copy_frozen(src, dst, expected, *, preserve_mode=False):
+    if src.is_symlink() or not src.is_file():
+        raise ExtensionError("Fixed input changed while staging: " + str(src))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if present(dst):
+        if dst.is_symlink() or not dst.is_file() or file_hash(dst) != expected:
+            raise ExtensionError("Workspace config collision: " + str(dst))
+        return
+    copy = shutil.copy2 if preserve_mode else shutil.copyfile
+    copy(src, dst)
+    if file_hash(dst) != expected:
+        raise ExtensionError("Fixed input changed while staging: " + str(src))
 
-def stage_workspace(source, configs, system_source, copier, include_fn):
-    """Public setup connection. Return False for the unchanged upstream path."""
-    data = verify_manifest(source)
-    if not data:
-        return False
-    workspace = Path(configs).parent
-    shutil.copytree(Path(source) / STATE_DIR, workspace / STATE_DIR)
-    _fixed_config_tree(Path(source) / STATE_DIR / "system-config", configs, include_fn)
-    if data["schema_version"] < 3:
+
+def _fixed_config_tree(state, data, kind, target, include_fn):
+    for item in data["files"]:
+        path = Path(item["path"])
+        if path.parts[0] == kind and include_fn(path.name):
+            _copy_frozen(state / path, Path(target) / path.relative_to(kind), item["sha256"])
+
+
+def _stageable(data):
+    if data and data["schema_version"] < 3:
         raise ExtensionError("Old snapshot does not freeze all configuration inputs; initialize a new experiment")
-    _fixed_config_tree(Path(source) / STATE_DIR / "experiment-config", configs, include_fn)
+    return data
+
+
+def stage_workspace(source, configs, system_source, copier, include_fn, *, expected=None):
+    """Public setup connection. Return False only for an unchanged native path."""
+    data = _stageable(verify_manifest(source))
+    if expected is not None and digest(expected) != digest(data):
+        raise ExtensionError("Frozen experiment changed after workspace guard")
+    if data is None:
+        return False
+
+    workspace = Path(configs).parent
+    state = workspace / STATE_DIR
+    state.mkdir()
+    for item in data["files"]:
+        name = item["path"]
+        _copy_frozen(Path(source) / STATE_DIR / name, state / name, item["sha256"], preserve_mode=True)
+    write_new_json(state / "manifest.json", data)
+    for kind in ("system-config", "experiment-config"):
+        _fixed_config_tree(state, data, kind, configs, include_fn)
     # Paths in this config are relative to the workspace, not installation sites.
     if data["modifier_repositories"]:
         import yaml
@@ -202,14 +204,21 @@ def stage_workspace(source, configs, system_source, copier, include_fn):
         p.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
     return True
 
+def _template(state, data, target):
+    for item in data["files"]:
+        if item["path"] == "execution-template":
+            _copy_frozen(state / item["path"], Path(target), item["sha256"])
+            return
+    raise ExtensionError("No execution template was frozen at init; cannot use a live site template")
+
+
 def copy_template(source, target, experiment_source):
-    if not (Path(experiment_source) / STATE_DIR / "manifest.json").exists():
+    data = _stageable(verify_manifest(experiment_source))
+    if data is None:
         os.symlink(source, target)
         return
-    frozen = Path(experiment_source) / STATE_DIR / "execution-template"
-    if not frozen.is_file():
-        raise ExtensionError("No execution template was frozen at init; cannot use a live site template")
-    shutil.copyfile(frozen, target)
+    _template(Path(experiment_source) / STATE_DIR, data, target)
+
 
 class WorkspaceSession:
     """Preflight before deletion; stage later, when paths exist.
@@ -220,6 +229,13 @@ class WorkspaceSession:
     def __init__(self, source, output):
         self.source = Path(source)
         self.manifest = guard_workspace(source, output)
+        self.state = self.source / STATE_DIR
+
+    def _stage(self, configs, system_source, include):
+        if not stage_workspace(self.source, configs, system_source, None, include, expected=self.manifest):
+            return False
+        self.state = Path(configs).parent / STATE_DIR
+        return True
 
     def stage_inputs(self, configs, system_source, common_source, common_target,
                      template_target, include):
@@ -230,13 +246,13 @@ class WorkspaceSession:
         """
         if not self.manifest:
             raise ExtensionError("Selected staging requires a frozen manifest")
-        if not stage_workspace(self.source, configs, system_source, None, include):
+        if not self._stage(configs, system_source, include):
             raise ExtensionError("Frozen staging was not handled")
         self.common(common_source, common_target, None, include)
         self.template(None, template_target)
 
     def stage(self, configs, system_source, native_copy, include):
-        if not stage_workspace(self.source, configs, system_source, None, include):
+        if not self._stage(configs, system_source, include):
             native_copy(system_source, configs, include)
             native_copy(self.source, configs, include)
 
@@ -244,7 +260,10 @@ class WorkspaceSession:
         if not self.manifest:
             native_copy(source, target, include)
         else:
-            _fixed_config_tree(self.source / STATE_DIR / "common-config", target, include)
+            _fixed_config_tree(self.state, self.manifest, "common-config", target, include)
 
     def template(self, source, target):
-        copy_template(source, target, self.source)
+        if self.manifest is None:
+            copy_template(source, target, self.source)
+        else:
+            _template(self.state, self.manifest, target)

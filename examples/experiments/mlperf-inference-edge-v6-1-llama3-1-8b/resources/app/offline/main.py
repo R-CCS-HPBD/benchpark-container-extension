@@ -138,6 +138,17 @@ scenario_map = {
 }
 
 
+def _abort_offline_driver():
+    # Called only from this dedicated driver's failed worker. LoadGen 6.0.17
+    # cannot cancel a pending StartTest through its Python binding. Never
+    # acknowledge unanswered queries or destroy a SUT still used by LoadGen.
+    try:
+        log.exception("Offline inference worker failed")
+        sys.stderr.flush()
+    finally:
+        os._exit(1)
+
+
 def main():
     args = get_args()
 
@@ -190,7 +201,10 @@ def main():
         )
 
     # Start sut before loadgen starts
-    sut.start()
+    if args.scenario == "Offline":
+        sut.start(on_worker_failure=_abort_offline_driver)
+    else:
+        sut.start()
     lgSUT = lg.ConstructSUT(sut.issue_queries, sut.flush_queries)
     log.info("Starting Benchmark run")
     lg.StartTestWithLogSettings(

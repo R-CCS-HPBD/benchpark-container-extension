@@ -19,9 +19,14 @@ REFERENCE = re.compile(r'\{[A-Za-z_][A-Za-z0-9_]*\}')
 
 
 def positive(value, name):
-    if isinstance(value, bool) or not re.fullmatch(r'[1-9][0-9]*', str(value)):
-        raise ValidationError('Parallel ' + name + ' must be a positive integer')
-    return int(value)
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    raise ValidationError('Parallel ' + name + ' must be a positive integer')
 
 
 def _names(values, label):
@@ -155,6 +160,6 @@ def validate_resolved(plan):
         'n_ranks': plan['expected_workers'] if plan.get('rank_accounting') == 'application-worker' else plan['tasks'],
         'mpi_command': plan['launcher'],
     })
-    if expected != plan:
+    if type(plan['expected_workers']) is not int or expected != plan:
         raise ValidationError('Resolved parallel contract is inconsistent')
     return plan

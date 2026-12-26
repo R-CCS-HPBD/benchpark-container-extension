@@ -58,9 +58,17 @@ class Hpl(Experiment, ProgrammingModel(ProgrammingModelType.Cuda)):
     )
 
     def get_extension_settings(self):
+        # This workload always emits one MPI rank. Reject invalid requests
+        # before creating an experiment or provisioning the image.
+        n, nb, p, q = (int(self.spec.variants[key][0]) for key in ("n", "nb", "p", "q"))
+        if min(n, nb, p, q) < 1:
+            raise ValueError("HPL smoke requires positive N, NB, P and Q")
+        if p * q != 1:
+            raise ValueError("HPL smoke requires P*Q=1")
         return {
             "container": {
                 "schema_version": 3,
+                "gpu_count": 1,
                 "benchmark_recipe": "resources/container/recipes/smoke.yaml",
                 "setup": {"offline": False, "timeout_seconds": 3600},
                 "executables": ["hpl"],
@@ -127,6 +135,8 @@ class Hpl(Experiment, ProgrammingModel(ProgrammingModelType.Cuda)):
         # Multi-GPU MPI execution is added after this smoke path is proven.
         self.add_experiment_variable("n_nodes", 1, named=False)
         self.add_experiment_variable("n_ranks", 1, named=False)
+        self.add_experiment_variable("n_accelerators", 1, named=False)
+        self.add_experiment_variable("accelerators_per_node", 1, named=False)
         self.add_experiment_variable(
             "processes_per_node", 1, named=False
         )

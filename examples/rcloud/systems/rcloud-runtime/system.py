@@ -2,8 +2,6 @@
 """Shared SingularityCE settings for RCloud. Select a concrete queue."""
 import json
 from pathlib import Path
-import platform
-import sys
 from benchpark.directives import variant
 from benchpark.system import System
 
@@ -15,12 +13,12 @@ class RcloudRuntime(System):
 
     variant('default_runtime', default='singularity', description='Default runtime, overridden per experiment instance')
     variant('singularity_executable', default='singularity', description='Actual SingularityCE executable; Apptainer alias is rejected')
-    variant('container_platform', default={'aarch64':'linux/arm64','x86_64':'linux/amd64'}.get(platform.machine(), 'unsupported'),
+    variant('container_platform', default='auto',
             description='Compute-node OS/architecture (not necessarily login-node architecture)')
     variant('image_cache', default="auto", description='Disposable derived/runtime cache, not retained catalog objects')
     variant('gpu_passthrough', default='nvidia', values=('nvidia',), description='GPU family')
     variant('backend_options_file', default='none', description='Optional JSON runtime-name -> backend_options mapping')
-    variant('worker_python', default=sys.executable, description='Host Python for the stdlib-only worker')
+    variant('worker_python', default='/usr/bin/python3', description='Host Python for the stdlib-only worker')
     variant('model_root', default='none',
             description='Absolute root directory for external model artifacts, or none')
     variant('dataset_root', default='none',
@@ -61,7 +59,7 @@ class RcloudRuntime(System):
                 artifact_roots[key] = str(path.resolve())
 
         self.extension_settings={'container':{'schema_version':3,
-            'default_runtime':value('default_runtime'),'runtimes':runtimes,'platform':value('container_platform'),
+            'default_runtime':value('default_runtime'),'runtimes':runtimes,'platform':self.compute_platform,
             'execution':{'worker_python':value('worker_python'),'gpu':value('gpu_passthrough')},
             'artifact_roots':artifact_roots}}
 

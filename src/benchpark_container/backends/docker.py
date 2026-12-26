@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local Linux Docker Engine backend. Remote daemons do not share host mounts."""
+from contextlib import contextmanager
 import csv
 import io
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import tempfile
 
 from .oci import OCIRuntimeBackend
-from ..util import ValidationError
+from ..util import ValidationError, strict_json
+
+
+def _local_endpoint(endpoint):
+    if (not isinstance(endpoint, str) or not endpoint.startswith('unix:///')
+            or any(c in endpoint for c in '\n\r\x00?#') or endpoint.endswith('/')
+            or '..' in PurePosixPath(endpoint[7:]).parts):
+        raise ValidationError('Docker endpoint must be an absolute local unix:// socket; remote daemons are unsupported')
+    return endpoint
 
 
 class DockerBackend(OCIRuntimeBackend):
@@ -62,11 +70,8 @@ class DockerBackend(OCIRuntimeBackend):
         if 'rootfs' in options:
             from ..disposable import validate_rootfs
             validate_rootfs(settings)
-        endpoint = options.get('endpoint') or os.environ.get('DOCKER_HOST') or 'unix:///var/run/docker.sock'
-        if (not isinstance(endpoint, str) or not endpoint.startswith('unix:///')
-                or any(c in endpoint for c in '\n\r\x00')
-                or '..' in PurePosixPath(endpoint[7:]).parts):
-            raise ValidationError('Docker endpoint must be an absolute local unix:// socket; remote daemons are unsupported')
+        if "endpoint" in options:
+            _local_endpoint(options["endpoint"])
         for key in ('config_dir', 'cgroup_parent'):
             if key in options and (not isinstance(options[key], str) or not options[key].startswith('/')
                                   or any(c in options[key] for c in '\n\r\x00')):
@@ -101,21 +106,15 @@ class DockerBackend(OCIRuntimeBackend):
         # Resolve the effective local Docker endpoint once, then freeze it.
         # Ambient Docker client settings are not allowed to redirect later
         # runtime commands after backend construction.
-        self.endpoint = (
-            self.options.get('endpoint')
-            or os.environ.get('DOCKER_HOST')
-            or 'unix:///var/run/docker.sock'
-        )
+        self.endpoint = _local_endpoint(self.options.get(
+            'endpoint', os.environ.get('DOCKER_HOST') or 'unix:///var/run/docker.sock'))
         self.private_config = None
         configured = self.options.get('config_dir')
         if configured:
             self.config_dir = Path(configured)
             if not self.config_dir.is_dir():
                 raise ValidationError('Declared Docker config_dir does not exist')
-            config_file = self.config_dir / 'config.json'
-            config = json.loads(config_file.read_text()) if config_file.is_file() else {}
-            if config.get('proxies'):
-                raise ValidationError('Docker config proxies can inject undeclared container environment; declare proxies explicitly in the experiment')
+            self._check_client_config()
         else:
             self.cache.mkdir(parents=True, exist_ok=True)
             self.private_config = tempfile.TemporaryDirectory(prefix='bpce-docker-config-', dir=self.cache)
@@ -123,6 +122,32 @@ class DockerBackend(OCIRuntimeBackend):
             (self.config_dir / 'config.json').write_text('{}\n')
         self.daemon = None
         self.rootless = False
+
+    def _check_client_config(self):
+        path = self.config_dir / 'config.json'
+        try:
+            if not path.exists() and not path.is_symlink():
+                return
+            if not path.is_file():
+                raise ValidationError('Non-regular Docker configuration')
+            config = strict_json(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            # Client configuration can include registry credentials.
+            raise ValidationError('Invalid Docker client configuration') from None
+        if (not isinstance(config, dict) or
+                (config.get("proxies") is not None and not isinstance(config["proxies"], dict))):
+            raise ValidationError('Invalid Docker client configuration')
+        if config.get('proxies'):
+            raise ValidationError('Docker config proxies can inject undeclared container environment')
+
+    @contextmanager
+    def command_scope(self, command):
+        # Docker reads client proxy settings at creation. Check again after
+        # planning, leaving inspect/remove available for owned cleanup.
+        if self.options.get("config_dir"):
+            self._check_client_config()
+        with super().command_scope(command) as launch:
+            yield launch
 
     def cli(self):
         # --host and --config prevent environment/currentContext from selecting
@@ -140,14 +165,20 @@ class DockerBackend(OCIRuntimeBackend):
         result = super().observe_runtime()
         response = self._run(self.cli() + ['info', '--format', '{{json .}}'])
         try:
-            info = json.loads(response.stdout)
-        except ValueError as error:
+            info = strict_json(response.stdout)
+        except (ValueError, RecursionError) as error:
             raise ValidationError('Docker daemon info is not JSON') from error
         if not isinstance(info, dict) or info.get('OSType') != 'linux':
             raise ValidationError('This backend requires a local Linux Docker Engine')
-        security = info.get('SecurityOptions') or []
-        self.rootless = any('rootless' in str(v) for v in security)
-        userns_remap = any('userns' in str(v) for v in security) and not self.rootless
+        security = info.get('SecurityOptions')
+        if security is None:
+            security = []
+        if not isinstance(security, list) or any(not isinstance(v, str) or not v.strip() for v in security):
+            raise ValidationError('Invalid Docker daemon SecurityOptions')
+        # Profile names and other attributes do not select a user namespace.
+        names = {v.split(',', 1)[0].strip().removeprefix('name=') for v in security}
+        self.rootless = 'rootless' in names
+        userns_remap = 'userns' in names and not self.rootless
 
         if userns_remap:
             raise ValidationError(

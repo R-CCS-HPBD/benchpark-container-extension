@@ -41,9 +41,11 @@ def finish_run(directory, record, *, before_seal=None):
     import copy
     from ..util import ValidationError
     from .evidence import evidence_file_metadata, validate_files
+    from .collectors.publication import require_open
     directory = Path(directory)
     if (directory / "cer.json").exists():
         raise FileExistsError(str(directory / "cer.json"))
+    require_open(directory)
     record["finished_at"] = now()
     files = copy.deepcopy(record.get("files", {}))
     # A registered artifact changing is integrity failure, not an optional
@@ -125,7 +127,11 @@ def finish_run(directory, record, *, before_seal=None):
             "finalization_errors": [type(exc).__name__ + ": " + str(exc)]}
     _validate_before_seal(directory, record, record["files"])
     if before_seal is not None:
+        # Release only after the retained copy has passed verification. The
+        # final record must still describe the bytes present after release.
         before_seal()
+        _validate_before_seal(directory, record, record["files"])
+    require_open(directory)
     record["record_sha256"] = identity(record)
     atomic_json(directory / "cer.json", record)
 
@@ -136,11 +142,12 @@ def _validate_before_seal(directory, record, files):
     Keep existing strict behavior (raise, no final cer.json), but do not lose
     the already observed application result when integrity validation fails.
     """
-    from .evidence import validate_files, validate_directory_symlinks
+    from .evidence import validate_files, validate_directory_symlinks, validate_references
     from .collectors.publication import FAILURE_RECORD
     try:
         validate_files(directory, files)
         validate_directory_symlinks(directory, record.get("observed", {}))
+        validate_references(record.get("evidence_references", []), record.get("attempt_id"), files)
     except Exception as exc:
         failure = {"schema_version": 1, "kind": "benchpark-evidence-integrity-failure",
             "attempt_id": record["attempt_id"], "condition_id": record["condition_id"],

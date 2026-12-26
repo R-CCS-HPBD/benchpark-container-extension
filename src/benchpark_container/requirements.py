@@ -9,6 +9,8 @@ This reader therefore snapshots only requirement/constraint text files.  Local
 wheel/sdist/path/VCS inputs are rejected here; if an experiment needs a custom
 build/install procedure it must be expressed as a Git-managed setup script.
 """
+import hashlib
+import os
 from pathlib import Path
 import re
 import shlex
@@ -17,7 +19,7 @@ from packaging.requirements import Requirement, InvalidRequirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version, InvalidVersion
 
-from .util import ValidationError, inside, check_no_secrets, sha256
+from .util import ValidationError, inside, check_no_secrets, validate_https
 
 
 def scan_requirements(root, requested):
@@ -25,22 +27,21 @@ def scan_requirements(root, requested):
     visited, visiting, pins, files, entries = set(), set(), {}, {}, []
 
     def locate(path):
+        # Include paths are interpreted relative to the name pip opens. Keep
+        # that name in the snapshot and verify its physical target separately.
         try:
-            relative = Path(path).resolve().relative_to(root)
-        except ValueError as e:
-            raise ValidationError("Requirements file escapes experiment source: " + str(path)) from e
-        return inside(root, str(relative), must_exist=True)
-
-    def add_file(path):
-        path = locate(path)
-        if not path.is_file():
-            raise ValidationError("Requirements input must be a regular file: " + str(path))
-        # Requirement resources are text declarations only.  Never snapshot a
-        # wheel/sdist/binary as part of the pip path.
-        if path.suffix.lower() in ('.whl', '.zip', '.gz', '.bz2', '.xz', '.tar'):
-            raise ValidationError("Python package payloads are not mounted; use a requirement pin or setup script: " + str(path))
-        files[str(path.relative_to(root))] = sha256(path)
-        return path
+            logical = Path(os.path.abspath(path)).relative_to(root)
+            physical = Path(path).resolve(strict=True)
+            physical.relative_to(root)
+            p = inside(root, logical, must_exist=True)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise ValidationError("Missing requirements file or path escapes experiment source") from error
+        if p.resolve() != physical or not p.is_file():
+            raise ValidationError("Requirements input must be an unambiguous regular file")
+        for suffix in (physical.suffix, p.suffix):
+            if suffix.lower() in (".whl", ".zip", ".gz", ".bz2", ".xz", ".tar"):
+                raise ValidationError("Python package payloads are not mounted; use a requirement pin or setup script")
+        return p, physical
 
     def add_pin(name, version, marker, origin):
         name = canonicalize_name(name)
@@ -67,14 +68,15 @@ def scan_requirements(root, requested):
         return parts[0]
 
     def visit(path):
-        p = locate(path)
-        if p in visiting:
+        p, physical = locate(path)
+        if physical in visiting:
             raise ValidationError("Cyclic requirements include: " + str(p.relative_to(root)))
         if p in visited:
             return
-        visiting.add(p)
-        add_file(p)
-        text = p.read_text(encoding="utf-8")
+        visiting.add(physical)
+        payload = physical.read_bytes()
+        files[str(p.relative_to(root))] = hashlib.sha256(payload).hexdigest()
+        text = payload.decode("utf-8")
         check_no_secrets(text)
         body = re.sub(r"\\\r?\n", " ", text)
         for line_no, raw in enumerate(body.splitlines(), 1):
@@ -117,6 +119,8 @@ def scan_requirements(root, requested):
                             raise ValidationError("Reproducible dependencies require binary wheels (:all:)")
                     elif not value.startswith("https://"):
                         raise ValidationError("Package locations in requirements must be HTTPS; local payloads belong in setup scripts: " + origin)
+                    else:
+                        validate_https(value)
                 else:
                     raise ValidationError("Unsupported reproducible pip option: " + option)
                 continue
@@ -137,13 +141,13 @@ def scan_requirements(root, requested):
             if len(versions) != 1 or versions[0].operator != "==" or "*" in versions[0].version:
                 raise ValidationError("Pin each Python dependency with name==version (no latest/ranges): " + origin + " " + requirement)
             add_pin(req.name, versions[0].version, str(req.marker) if req.marker else None, origin)
-        visiting.remove(p)
+        visiting.remove(physical)
         visited.add(p)
 
     if not isinstance(requested, (list, tuple)) or not all(isinstance(r, str) for r in requested):
         raise ValidationError("requirements must be a list of source-relative files")
     for rel in requested:
-        visit(inside(root, rel, must_exist=True))
+        visit(inside(root, rel))
 
     unconditional = {}
     for entry in entries:

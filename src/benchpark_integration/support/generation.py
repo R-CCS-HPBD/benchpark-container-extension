@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """External declarative configuration boundary; no live Benchpark object access."""
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 from benchpark_integration.api import (API_VERSION, ConfigurationContribution, ExtensionError,
@@ -75,7 +76,7 @@ def resolve_experiment(data):
         context = ResolutionContext(name=data["name"],
             explicit=state.get("extension_explicit", {}), variants=data["variants"],
             system=system.get(name, {}), requirements=settings.get(name, {}),
-            source_root=data["source_root"],
+            source_root=data["source_root"], system_root=str(Path(system_dir).resolve()),
             provenance={"system_snapshot_sha256": file_hash(snapshot) if snapshot.is_file() else None,
                         "preparations": state.get("preparation_records", {})})
         value = desc.resolver(context)
@@ -125,6 +126,9 @@ class RambleGeneration:
     def finish(self, data):
         if not self.values:
             return data
+        # A late collision must not mutate earlier templates or append
+        # modifiers to the caller's input. The caller uses the returned tree.
+        data = deepcopy(data)
         ramble = data["ramble"]
         names = {m["name"] for m in ramble.get("modifiers", [])}
         for c in self.values:
@@ -136,7 +140,10 @@ class RambleGeneration:
         for app in ramble.get("applications", {}).values():
             for workload in app.get("workloads", {}).values():
                 for experiment in workload.get("experiments", {}).values():
-                    occupied = set(ramble.get("variables", {})) | set(app.get("variables", {})) | set(workload.get("variables", {})) | set(experiment.get("variables", {}))
+                    scopes = (ramble, app, workload, experiment)
+                    occupied = {key for scope in scopes for key in scope.get("variables", {})}
+                    assigned = {key for scope in scopes
+                                for key in scope.get("env_vars", {}).get("set", {})}
                     var = experiment.setdefault("variables", {})
                     env = experiment.setdefault("env_vars", {}).setdefault("set", {})
                     for c in self.values:
@@ -145,7 +152,8 @@ class RambleGeneration:
                                 raise ExtensionError("Extension variable collision: " + name)
                             occupied.add(name); var[name] = plain(value)
                         for name, value in c.environment.items():
-                            if name in env:
+                            if name in assigned:
                                 raise ExtensionError("Extension environment collision: " + name)
+                            assigned.add(name)
                             env[name] = plain(value)
         return data

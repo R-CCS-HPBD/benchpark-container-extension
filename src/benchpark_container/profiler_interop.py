@@ -10,11 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-import json
-import os
 import re
 
-from .util import ValidationError, sha256, identity, atomic_json, atomic_json_verified
+from .util import ValidationError, sha256, identity, atomic_json, atomic_json_verified, strict_json
 
 BUNDLE_RESOURCE = "profiler/bundle"
 INNER_BUNDLE = "/bpce-profiler-bundle"
@@ -50,21 +48,27 @@ def _file(root, relative):
     return path
 
 
+def validate_capture_id(value):
+    # Match the Worker identifier before using it as a directory component.
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value):
+        raise ValidationError("Invalid Profiler capture_id")
+
+
 def _load(path):
     path = Path(path)
-    if path.stat().st_size > 32 * 1024 * 1024:
+    if path.is_symlink() or not path.is_file():
+        raise ValidationError("Invalid Profiler metadata file")
+    with path.open("rb") as stream:
+        raw = stream.read(32 * 1024 * 1024 + 1)
+    if len(raw) > 32 * 1024 * 1024:
         raise ValidationError("Profiler JSON exceeds metadata limit")
-    def pairs(items):
-        out = {}
-        for key, value in items:
-            if key in out:
-                raise ValidationError("Duplicate Profiler JSON key: " + key)
-            out[key] = value
-        return out
-    def constant(val):
-        raise ValidationError("Invalid profiler JSON constant: " + val)
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=pairs,
-                      parse_constant=constant)
+    try:
+        value = strict_json(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid Profiler JSON") from exc
+    if not isinstance(value, dict):
+        raise ValidationError("Expected a Profiler JSON object")
+    return value
 
 
 def _requested_capture_ranks(request):
@@ -83,6 +87,19 @@ def _requested_capture_ranks(request):
     return sorted(ranks)
 
 
+def _selected_ranks(binding, tasks):
+    selected = binding["selection"]
+    if type(tasks) is not int or tasks < 1:
+        raise ValidationError("Invalid task count for capture selection")
+    if selected == "all":
+        return range(tasks)
+    if (not isinstance(selected, list) or not selected
+            or any(type(r) is not int or not 0 <= r < tasks for r in selected)
+            or any(a >= b for a, b in zip(selected, selected[1:]))):
+        raise ValidationError("Invalid frozen capture selection")
+    return selected
+
+
 def capture_rank_selected(spec, rank):
     p = spec.get("profiler", {})
     if not p.get("enabled"):
@@ -92,10 +109,10 @@ def capture_rank_selected(spec, rank):
         if type(rank) is not int or rank != 0:
             raise ValidationError("Invalid serial capture rank")
         return True
+    selected = _selected_ranks(p["parallel_capture"], parallel["tasks"])
     if type(rank) is not int or not 0 <= rank < parallel["tasks"]:
         raise ValidationError("Invalid outer task rank")
-    selected = p["parallel_capture"]["selection"]
-    return selected == "all" or rank in selected
+    return rank in selected
 
 
 def capture_selection_record(spec, rank):
@@ -159,7 +176,8 @@ def validate_parallel_capture(spec, request, *, concrete=False):
     if (type(binding["schema_version"]) is not int
             or binding["schema_version"] != (1 if ranks == "all" else 2)
             or binding["scope"] != scope
-            or binding["selection"] != ranks):
+            or binding["selection"] != ranks
+            or (ranks != "all" and any(type(r) is not int for r in binding["selection"]))):
         raise ValidationError("Unsupported parallel capture binding")
 
     if ranks != "all":
@@ -188,7 +206,7 @@ def validate_parallel_capture(spec, request, *, concrete=False):
     if (cap["request_sha256"] != p["request_sha256"]
             or cap["bundle_manifest_sha256"] != p["manifest_sha256"]
             or cap["request_sha256"] != identity(request)
-            or cap["implementation"] != request["implementation"]):
+            or identity(cap["implementation"]) != identity(request["implementation"])):
         raise ValidationError("Parallel capability identity mismatch")
 
     constraints = cap["constraints"]
@@ -283,6 +301,11 @@ def _verify_frozen_bundle(spec, resources):
     if (not required <= set(p) <= required | {"parallel_capture", "job_api_version", "selection"}
             or p["enabled"] is not True):
         raise ValidationError("Invalid frozen Profiler plan contract")
+    from .contracts import executable_value
+    executable_value(p["python"], "Profiler image Python")
+    validate_capture_id(p["capture_id"])
+    if "executables" in spec and spec["executables"] != [p["executable_id"]]:
+        raise ValidationError("Frozen Profiler target differs from owner")
     root = Path(resources).resolve()
     selection = p.get("selection")
     if selection is None:
@@ -306,7 +329,7 @@ def _verify_frozen_bundle(spec, resources):
         raise ValidationError("Frozen Profiler manifest hash mismatch")
     manifest = _load(manifest_path)
     if (set(manifest) != {"schema_version", "kind", "request_sha256", "files"}
-            or manifest["schema_version"] != 1
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
             or manifest["kind"] != "benchpark-profiler-bundle"
             or not isinstance(manifest["files"], dict)):
         raise ValidationError("Invalid frozen Profiler manifest")
@@ -327,7 +350,10 @@ def _verify_frozen_bundle(spec, resources):
     request = _load(_file(bundle, "request.json"))
     if identity(request) != manifest["request_sha256"] or identity(request) != p["request_sha256"]:
         raise ValidationError("Frozen Profiler request digest mismatch")
-    if request["profile"]["target"]["executable"] != p["executable_id"]:
+    if type(request.get("schema_version")) is not int or request["schema_version"] not in (2, 3):
+        raise ValidationError("Invalid Profiler request schema")
+    target = request["profile"]["target"]
+    if target["executable"] != p["executable_id"] or target.get("process_role") != "benchmark":
         raise ValidationError("Frozen Profiler target mismatch")
     _verify_selection_binding(spec, root, request)
     validate_parallel_capture(spec, request, concrete=True)
@@ -363,9 +389,10 @@ def _gpu_capture_context(vendor, supplied, *, max_devices=1):
     active = "allocated_hip_uuids" if vendor == "amd" else "allocated_cuda_uuids"
     inactive = "allocated_cuda_uuids" if vendor == "amd" else "allocated_hip_uuids"
     values = supplied[active]
-    if (type(values) is not list or not values or supplied[inactive] != []
-            or (max_devices is not None and len(values) > max_devices)):
-        raise ValidationError("Profiler requires one GPU UUID for the selected backend")
+    if type(values) is not list or not values or supplied[inactive] != []:
+        raise ValidationError("Profiler requires GPU UUIDs only for the selected backend")
+    if max_devices is not None and len(values) > max_devices:
+        raise ValidationError(f"Profiler GPU count {len(values)} exceeds provider limit {max_devices}")
     pattern = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
     if vendor == "nvidia":
         pattern = r"(?:GPU-)?" + pattern
@@ -379,35 +406,41 @@ def _gpu_capture_context(vendor, supplied, *, max_devices=1):
             "gpu_exclusive": supplied["gpu_exclusive"]}
 
 
-def validate_gpu_capture_admission(spec, shared_environment):
-    """Validate provider-required allocations before launching any task."""
-    plan = spec["parallel"]
+def _parallel_devices(spec):
     constraints = spec["profiler"]["parallel_capture"]["capability"]["constraints"]
-    if constraints["device_scope"] == "none":
+    limit = _capture_device_limit(constraints)
+    backend = constraints["gpu_backend"]
+    if backend != "none" and backend != spec["runtime"].get("gpu", "none"):
+        raise ValidationError("Parallel capability/backend mismatch")
+    return backend, limit
+
+
+def validate_gpu_capture_admission(spec, shared_environment):
+    """Check all task identities, applying provider limits only to selected ranks."""
+    backend, limit = _parallel_devices(spec)
+    if backend == "none":
         return
+    plan = spec["parallel"]
     if plan["schema_version"] != 2:
         raise ValidationError("GPU capture requires frozen coordinator allocation")
 
-    selected = [rank for rank in range(plan["tasks"])
-                if capture_rank_selected(spec, rank)]
-    if not selected:
-        raise ValidationError("No selected GPU capture tasks")
-
-    for rank in selected:
-        parallel_gpu_context(spec, shared_environment, rank)
+    from .parallel.allocation import validated_task_allocations
+    tasks = validated_task_allocations(plan, shared_environment, backend)
+    for rank in _selected_ranks(spec["profiler"]["parallel_capture"], plan["tasks"]):
+        _allocation_context(backend, tasks[str(rank)], limit)
 
 
 def parallel_gpu_context(spec, shared_environment, rank):
     """Adapt generic owner allocation to the existing capture envelope."""
-    constraints = spec["profiler"]["parallel_capture"]["capability"]["constraints"]
-    if constraints["device_scope"] == "none":
+    backend, limit = _parallel_devices(spec)
+    if backend == "none":
         return None
-    limit = _capture_device_limit(constraints)
-
     from .parallel.allocation import task_gpu_uuids
-    backend = spec["runtime"]["gpu"]
     uuids = task_gpu_uuids(spec["parallel"], shared_environment, rank, backend)
+    return _allocation_context(backend, uuids, limit)
 
+
+def _allocation_context(backend, uuids, limit):
     fields = {"amd": "allocated_hip_uuids", "nvidia": "allocated_cuda_uuids"}
     if backend not in fields:
         raise ValidationError("Unsupported GPU context backend")
@@ -445,13 +478,22 @@ def probe_owner_binding(rt, spec, resources, attempt, image,
                               environment, timeout, script_hash, disposable=False)
 
 
+# The Profiler v2 Owner contract protects executable and interpreter lookup.
+_LOOKUP_ENVIRONMENT = frozenset(
+    "PATH LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT PYTHONPATH PYTHONHOME BASH_ENV ENV".split())
+
+
+def _valid_environment_hashes(hashes):
+    return all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+               for value in hashes.values())
+
+
 def _probe_environment(rt, spec, image, scratch, inputs, mounts, environment,
                        timeout, script_hash, *, disposable):
     import subprocess
     from .backends.base import prepared_command
-    keys = set(environment) | set(
-        "PATH LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT PYTHONPATH PYTHONHOME "
-        "BASH_ENV ENV PYTHONDONTWRITEBYTECODE CUDA_VISIBLE_DEVICES "
+    keys = set(environment) | _LOOKUP_ENVIRONMENT | set(
+        "PYTHONDONTWRITEBYTECODE CUDA_VISIBLE_DEVICES "
         "HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES GPU_DEVICE_ORDINAL".split())
     probe = (
         "import os,json,hashlib,sys;"
@@ -467,19 +509,27 @@ def _probe_environment(rt, spec, image, scratch, inputs, mounts, environment,
             result = subprocess.run(prepared.argv, env=prepared.host_environment,
                 capture_output=True, text=True, timeout=min(timeout, 120), **cwd)
         except subprocess.TimeoutExpired:
-            if disposable:
-                prepared.report_outcome(124, "TIMEOUT")
+            prepared.report_outcome(124, "TIMEOUT")
             raise
-        if disposable:
-            prepared.report_outcome(result.returncode, "COMPLETED" if result.returncode == 0 else "FAILED")
+        prepared.report_outcome(result.returncode, "COMPLETED" if result.returncode == 0 else "FAILED")
     if result.returncode:
         raise ValidationError("Owner environment probe failed")
-    hashes = json.loads(result.stdout)
-    if set(hashes) != keys or not all(re.fullmatch(r"[0-9a-f]{64}", v)
-                                    for v in hashes.values()):
+    try:
+        hashes = strict_json(result.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid owner environment probe") from exc
+    if not isinstance(hashes, dict) or set(hashes) != keys or not _valid_environment_hashes(hashes):
         raise ValidationError("Invalid owner environment probe")
     return {"script_sha256": script_hash, "environment_sha256": hashes,
             "allowed_profile_environment": []}
+
+
+def _validate_capture_launch(image, argv):
+    if not isinstance(image.identity, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image.identity):
+        raise ValidationError("Profiler requires immutable image identity")
+    if (not isinstance(argv, list) or not argv or not argv[0]
+            or any(not isinstance(arg, str) or any(ord(c) < 32 for c in arg) for arg in argv)):
+        raise ValidationError("Profiler benchmark command must be structured argv")
 
 
 def _owner_bound_job(job, attempt, binding):
@@ -491,6 +541,19 @@ def _owner_bound_job(job, attempt, binding):
     argv = job["command"]["argv"]
     if len(argv) != 2 or argv[1] != BENCHMARK_SCRIPT:
         raise ValidationError("Owner command differs from generated benchmark script")
+    hashes = binding["environment_sha256"]
+    overrides = binding["allowed_profile_environment"]
+    if not isinstance(hashes, dict) or not isinstance(overrides, list):
+        raise ValidationError("Invalid owner environment bindings")
+    if any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+           for name in [*hashes, *overrides]):
+        raise ValidationError("Invalid owner environment name")
+    if not _valid_environment_hashes(hashes):
+        raise ValidationError("Invalid owner environment digest")
+    if (_LOOKUP_ENVIRONMENT | hashes.keys()).intersection(overrides):
+        raise ValidationError("Profile overrides protected environment")
+    if "PATH" not in hashes and any("/" not in exe for exe in (argv[0], job["context"]["python"])):
+        raise ValidationError("Owner PATH digest required for executable lookup")
     scratch = Path(attempt) / "scratch"
     script = scratch / "benchmark.sh"
     if scratch.is_symlink() or script.is_symlink() or not script.is_file():
@@ -543,11 +606,7 @@ def prepare_capture(spec, resources, attempt, image, benchmark_argv, runtime_mou
         p["parallel_capture"]["capability"]["constraints"])
     allocation = _gpu_capture_context(
         spec["runtime"].get("gpu", "none"), gpu_context, max_devices=limit)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", p["capture_id"]):
-        raise ValidationError("Profiler capture ID invalid")
-    if not isinstance(benchmark_argv, list) or not benchmark_argv or not all(
-            isinstance(x, str) for x in benchmark_argv):
-        raise ValidationError("Profiler benchmark command must be structured argv")
+    _validate_capture_launch(image, benchmark_argv)
     for item in runtime_mounts:
         target = item["target"]
         if any(target == reserved or target.startswith(reserved + "/") or reserved.startswith(target + "/")
@@ -596,6 +655,17 @@ def prepare_capture(spec, resources, attempt, image, benchmark_argv, runtime_mou
     return decoration, mounts
 
 
+def _read_observation(obs_path):
+    obs = _load(obs_path)
+    unsigned = dict(obs)
+    if (type(obs.get("schema_version")) is not int or obs["schema_version"] != 1
+            or obs.get("kind") != "benchpark-profiler-observation" or obs.get("phase") != "finalized"
+            or unsigned.pop("record_sha256", None) != identity(unsigned)
+            or type(obs.get("accepted")) is not bool):
+        raise ValidationError("Profiler observation identity/status mismatch")
+    return obs
+
+
 def inspect_capture(decoration):
     """Verify finalized observation, job origin and ALL artifact bytes."""
     return _inspect_capture(decoration)
@@ -606,31 +676,38 @@ def _inspect_capture(decoration, *, verified_files=None):
     if identity(decoration.job) != decoration.job_sha256:
         raise ValidationError("Profiler job hash changed")
     root = Path(decoration.host_output)
-    if root.is_symlink():
+    if root.is_symlink() or root.parent.is_symlink():
         raise ValidationError("Profiler capture root is a symlink")
     root = root.resolve()
-    obs_path = _file(root, "observation.json")
-    obs = _load(obs_path)
-    unsigned = dict(obs)
-    if (obs.get("kind") != "benchpark-profiler-observation" or obs.get("phase") != "finalized"
-            or unsigned.pop("record_sha256", None) != identity(unsigned)
-            or type(obs.get("accepted")) is not bool):
-        raise ValidationError("Profiler observation identity/status mismatch")
-    if obs.get("job_sha256") != decoration.job_sha256 or obs.get("context") != decoration.job["context"]:
+    attempt = root.parent.parent
+    context = decoration.job["context"]
+    capture = context["capture_id"]
+    validate_capture_id(capture)
+    if root != attempt / "profiler" / capture or attempt.name != context["attempt_id"]:
+        raise ValidationError("Profiler capture output in wrong attempt location")
+    job_path = _file(attempt, f"profiler-prepared/{capture}/job.json")
+    if (Path(decoration.host_job).absolute() != job_path
+            or identity(_load(job_path)) != decoration.job_sha256):
+        raise ValidationError("Profiler prepared job changed")
+    obs = _read_observation(_file(root, "observation.json"))
+    if obs.get("job_sha256") != decoration.job_sha256 or identity(obs.get("context")) != identity(context):
         raise ValidationError("Profiler observation foreign capture/job")
     manifest = _file(root, "artifact_manifest.json")
     if sha256(manifest) != obs.get("artifact_manifest_sha256"):
         raise ValidationError("Profiler capture manifest changed")
     data = _load(manifest)
-    if set(data) != {"schema_version", "artifacts"} or data["schema_version"] != 1:
+    if (set(data) != {"schema_version", "artifacts"}
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1):
         raise ValidationError("Profiler artifact manifest schema mismatch")
     artifacts = data["artifacts"]
-    if not isinstance(artifacts, list) or artifacts != obs.get("artifacts"):
+    if not isinstance(artifacts, list) or identity(artifacts) != identity(obs.get("artifacts")):
         raise ValidationError("Profiler observation and artifact manifest disagree")
     seen = set()
     for item in artifacts:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "bytes", "role"}:
             raise ValidationError("Invalid profiler artifact manifest item")
+        if not isinstance(item["path"], str) or not isinstance(item["role"], str):
+            raise ValidationError("Invalid profiler artifact path or role")
         if item["path"] in seen:
             raise ValidationError("Duplicate profiler artifact")
         seen.add(item["path"])
@@ -641,7 +718,8 @@ def _inspect_capture(decoration, *, verified_files=None):
             rel = file.relative_to(root.parent.parent).as_posix()
             entry = verified_files.get(rel)
             if (not isinstance(entry, dict)
-                    or entry.get("bytes") != item["bytes"]
+                    or type(entry.get("bytes")) is not int
+                    or entry["bytes"] != item["bytes"]
                     or entry.get("sha256") != item["sha256"]):
                 raise ValidationError("Profiler artifact differs from verified CER evidence")
             actual_sha = entry["sha256"]
@@ -656,13 +734,15 @@ def _inspect_capture(decoration, *, verified_files=None):
             actual.add(path.relative_to(root).as_posix())
     if actual - {"observation.json", "artifact_manifest.json", "progress.json"} != seen:
         raise ValidationError("Profiler output contains unregistered/unexpected files")
-    if "origin.json" in seen:
-        origin = _load(_file(root, "origin.json"))
-        expected = {"schema_version": 1, "attempt_id": decoration.job["context"]["attempt_id"],
-                    "capture_id": decoration.job["context"]["capture_id"],
-                    "job_sha256": decoration.job_sha256}
-        if origin != expected:
-            raise ValidationError("Profiler origin mismatches capture")
+    if "origin.json" not in seen:
+        raise ValidationError("Missing Profiler origin")
+    origin = _load(_file(root, "origin.json"))
+    expected = {"schema_version": 1, "attempt_id": context["attempt_id"],
+                "capture_id": capture, "job_sha256": decoration.job_sha256}
+    if identity(origin) != identity(expected):
+        raise ValidationError("Profiler origin mismatches capture")
+    from .profiler_observation import verify_observation
+    verify_observation(obs, decoration.job, seen, lambda name: _load(_file(root, name)))
     return obs
 
 
@@ -710,6 +790,9 @@ def _collect_capture(attempt, record, decoration, *,
             and identity(observation) != identity(expected_observation)):
         raise ValidationError("Capture changed after group verification")
     reference = _capture_reference(decoration, observation)
+    _check_frozen_reference(record, reference)
+    if observation.get("capture_role") == "passive-telemetry" and expected_observation is None:
+        raise ValidationError("Unbound passive capture")
     if reference["attempt_id"] != record["attempt_id"]:
         raise ValidationError("Profiler capture belongs to a different CER attempt")
     capture = reference["capture_id"]
@@ -763,6 +846,27 @@ def verified_benchmark_nonzero(reference, observation):
             and any(v != 0 for v in codes))
 
 
+def _check_frozen_reference(record, reference):
+    """Check intent both before registration and against the sealed owner record."""
+    binding = record.get("resolved", {}).get("profiler", {})
+    capture = reference["capture_id"]
+    if "co_capture" in binding:
+        entries = binding["co_capture"]["layout"]["captures"]
+        matches = [entry for entry in entries if entry["capture_id"] == capture]
+        if len(matches) != 1:
+            raise ValidationError("Profiler capture absent from frozen request")
+        expected, = matches
+    else:
+        expected = binding
+    cfg = reference["configuration"]
+    # A preflight failure may not yet have read the request.
+    if (binding.get("enabled") is not True or expected.get("capture_id") != capture
+            or cfg["bundle_manifest_sha256"] != expected.get("manifest_sha256")
+            or ((reference["accepted"] or cfg["request_sha256"] is not None)
+                and cfg["request_sha256"] != expected.get("request_sha256"))):
+        raise ValidationError("Capture differs from frozen request")
+
+
 def _validate_link_membership(sealed, reference, capture):
     if (sealed.get("attempt_id") != reference.get("attempt_id")
             or sealed.get("run_id") != reference.get("attempt_id")):
@@ -771,25 +875,87 @@ def _validate_link_membership(sealed, reference, capture):
         actual = sealed["observed"]["profiler"]["captures"][capture]
     except (KeyError, TypeError) as exc:
         raise ValidationError("Sealed CER has no matching Profiler capture reference") from exc
-    if actual != reference:
+    if identity(actual) != identity(reference):
         raise ValidationError("Sealed CER Profiler capture reference mismatch")
+    _check_frozen_reference(sealed, reference)
     owner_refs = [r for r in sealed.get("evidence_references", []) if isinstance(r, dict)
                   and r.get("owner") == "profiler" and isinstance(r.get("scope"), dict)
-                  and r["scope"].get("capture_id") == capture
-                  and r["scope"].get("attempt_id") == sealed["attempt_id"]]
-    if len(owner_refs) != 1:
+                  and r["scope"].get("capture_id") == capture]
+    scope = {"capture_id": capture, "attempt_id": sealed["attempt_id"],
+             "execution_plane": "container-inner"}
+    if len(owner_refs) != 1 or owner_refs[0]["scope"] != scope:
         raise ValidationError("Sealed CER does not uniquely register Profiler ownership")
     registered = owner_refs[0].get("files")
-    if not isinstance(registered, list):
-        raise ValidationError("Sealed CER has no Profiler file membership")
+    if (not isinstance(registered, list) or not all(isinstance(r, str) for r in registered)
+            or len(registered) != len(set(registered))):
+        raise ValidationError("Invalid sealed Profiler file membership")
     required = {reference["observation"]["path"], reference["artifact_manifest"]["path"],
                 f"profiler-prepared/{capture}/job.json"}
-    if not required <= set(registered):
-        raise ValidationError("Sealed CER omitted a Profiler referenced file")
     sealed_files = sealed.get("files", {})
-    if not all(key in sealed_files for key in registered):
+    required.update(key for key in sealed_files if key.startswith(f"profiler/{capture}/"))
+    group = sealed["observed"]["profiler"].get("co_capture", {})
+    if group.get("primary_capture_id") == capture:
+        required.update({"profiler-prepared/.co-capture/launch.json",
+                         "profiler-prepared/.co-capture/response.json"})
+    if set(registered) != required or not required <= sealed_files.keys():
         raise ValidationError("Sealed CER Profiler evidence membership is incomplete")
     return registered
+
+
+def verify_report_permission(attempt, record):
+    """Reconcile registered reports with the request retained at execution.
+
+    Call after the CER inventory is verified. The live Profiler, original job
+    paths and a directory named after the attempt are not needed for readback.
+    """
+    if record.get("status") != "COMPLETED":
+        return None
+    claim = record["result"].get("profiler_status")
+    section = record["observed"].get("profiler", {})
+    if not isinstance(section, dict) or not isinstance(section.get("captures", {}), dict):
+        raise ValidationError("Invalid CER Profiler captures")
+    captures = section.get("captures", {})
+    if not captures:
+        if claim in (None, "COLLECTED"):
+            return None
+        if (section or record.get("resolved", {}).get("profiler")
+                or any(isinstance(r, dict) and r.get("owner") == "profiler"
+                       for r in record.get("evidence_references", []))):
+            raise ValidationError("Missing CER Profiler capture")
+        return "not-recorded"
+
+    permission = None
+    for capture, ref in captures.items():
+        validate_capture_id(capture)
+        if (not isinstance(ref, dict) or ref.get("capture_id") != capture
+                or ref.get("accepted") is not True or not isinstance(ref.get("profiling_status"), str)
+                or (claim is not None and ref["profiling_status"] != claim)):
+            raise ValidationError("Invalid CER profiler_status for COMPLETED")
+        try:
+            _validate_link_membership(record, ref, capture)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValidationError("Invalid CER Profiler reference") from exc
+        path = _file(attempt, f"profiler/{capture}/observation.json")
+        if identity(_ref_file(attempt, path)) != identity(ref["observation"]):
+            raise ValidationError("Invalid CER Profiler observation reference")
+        obs = _read_observation(path)
+        request = obs.get("requested")
+        context = obs.get("context")
+        if (not isinstance(context, dict) or context.get("capture_id") != capture
+                or context.get("attempt_id") != record["attempt_id"]
+                or obs.get("job_sha256") != ref["configuration"]["job_sha256"]
+                or obs["accepted"] is not True or obs.get("status") != ref["status"]
+                or obs.get("profiling_status") != ref["profiling_status"]):
+            raise ValidationError("Invalid CER profiler_status for COMPLETED")
+        if (not isinstance(request, dict) or not isinstance(request.get("profile"), dict)
+                or identity(request) != obs.get("request_sha256")
+                or obs["request_sha256"] != ref["configuration"]["request_sha256"]):
+            raise ValidationError("Profiler request identity mismatch")
+        from .profiler_observation import _acceptance
+        _acceptance(obs, request["profile"])
+        if obs["profiling_status"] != "COLLECTED":
+            permission = "verified"
+    return permission
 
 
 def _validate_link_ownership(attempt, decoration, reference):
@@ -804,8 +970,16 @@ def _validate_link_ownership(attempt, decoration, reference):
     registered = _validate_link_membership(
         sealed, reference, decoration.job["context"]["capture_id"])
     validate_files(attempt, {key: sealed["files"][key] for key in registered})
-    if capture_reference(decoration) != reference:
+    if identity(capture_reference(decoration)) != identity(reference):
         raise ValidationError("Profiler compact reference differs from current capture")
+    root = Path(attempt).resolve()
+    output = Path(decoration.host_output).resolve()
+    capture = decoration.job["context"]["capture_id"]
+    if output != root / "profiler" / capture:
+        raise ValidationError("Profiler capture belongs to a different attempt")
+    disk = {p.relative_to(root).as_posix() for p in output.rglob("*") if p.is_file()}
+    if disk != {p for p in registered if p.startswith(f"profiler/{capture}/")}:
+        raise ValidationError("Profiler capture membership differs from sealed files")
     return cer
 
 
@@ -831,6 +1005,8 @@ def link_capture(attempt, decoration, expected_reference, *, receipt_directory):
     receipt_directory = Path(receipt_directory)
     if not receipt_directory.is_absolute():
         raise ValidationError("Profiler receipt path must be absolute")
+    if ".." in receipt_directory.parts or receipt_directory.resolve().is_relative_to(root):
+        raise ValidationError("Profiler receipt must stay outside the sealed attempt")
     current = Path(receipt_directory.anchor)
     for part in receipt_directory.parts[1:]:
         current = current / part

@@ -2,10 +2,8 @@
 """Shared native-SIF behavior. Apptainer and Singularity remain distinct backends."""
 from contextlib import contextmanager
 import csv
-import fcntl
 import hashlib
 import io
-import json
 import os
 import re
 import stat
@@ -15,7 +13,25 @@ import subprocess
 import tempfile
 
 from .base import RuntimeBackend, RuntimeCapabilities, ImageRef, oci_reference
-from ..util import ValidationError, identity, atomic_json, sha256
+from ..util import ValidationError, identity, atomic_json, sha256, strict_json
+
+
+def _validation_control(audit):
+    """Remember the host-owned directory identities and exact control inputs."""
+    dirs = (audit, audit / "control", audit / "observed")
+    try:
+        if any(p.is_symlink() or not p.is_dir() for p in dirs):
+            raise ValidationError("Invalid validation control directories")
+        files = {}
+        for entry in (audit / "control").iterdir():
+            st = entry.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ValidationError("Invalid validation control file")
+            files[entry.name] = sha256(entry)
+        return {"directories": tuple((s.st_dev, s.st_ino) for s in (p.stat() for p in dirs)),
+                "files": files}
+    except OSError as exc:
+        raise ValidationError("Cannot verify validation control inputs") from exc
 
 
 class SIFRuntimeBackend(RuntimeBackend):
@@ -25,6 +41,54 @@ class SIFRuntimeBackend(RuntimeBackend):
                                        preparation_session=True)
     env_prefix = ""
     cache_namespace = ""
+
+    @classmethod
+    def matches_measurement_launch(cls, spec, observed):
+        from ..contracts import BENCHMARK_SCRIPT
+        command = observed["command"]
+        if not super().matches_measurement_launch(spec, observed) or command[1:2] != ["exec"]:
+            return False
+        image = observed["image"]["sif_path"]
+        if not isinstance(image, str) or not image or command[2:].count(image) != 1:
+            return False
+        # Parse the outer options emitted by this backend. Stop at the first
+        # operand even if the expected path appears later in the payload.
+        options = iter(command[2:])
+        selectors = []
+        for option in options:
+            if option in ("--bind", "--env", "--home", "--no-mount", "--overlay", "--pwd", "--workdir"):
+                if next(options, None) is None:
+                    return False
+            elif option.partition("=")[0] in ("--nv", "--rocm"):
+                selectors.append(option)
+            elif option in ("--cleanenv", "--contain", "--containall", "--no-eval",
+                            "--tmp-sandbox", "--writable-tmpfs"):
+                continue
+            else:
+                operand = next(options, None) if option == "--" else option
+                if operand != image:
+                    return False
+                break
+        else:
+            return False
+        gpu = spec["runtime"].get("gpu", "none")
+        if selectors != {"none": [], "nvidia": ["--nv"], "amd": ["--rocm"]}.get(gpu):
+            return False
+        payload = list(options)
+        # The profiler owns its wrapped inner invocation.
+        profiler = spec.get("profiler", {})
+        if (profiler.get("enabled") or "co_capture" in profiler) and "profiler_launch" in observed:
+            return bool(payload)
+        if spec["runtime"].get("backend_options", {}).get("rootfs"):
+            from ..disposable import GUARD_ARGV
+            offset = len(GUARD_ARGV)
+            if (payload[:offset] != list(GUARD_ARGV) or len(payload) != offset + 4
+                    or not re.fullmatch(r"[0-9a-f]{32}", payload[offset])
+                    or payload[offset + 1] != cls.name):
+                return False
+            payload = payload[offset + 2:]
+        shell = observed["software_environment"]["tools"]["shell"]
+        return payload == [shell, BENCHMARK_SCRIPT]
 
     @classmethod
     def validate_config(cls, settings):
@@ -51,12 +115,12 @@ class SIFRuntimeBackend(RuntimeBackend):
             raise ValidationError('Unknown SIF isolation policy')
         if not isinstance(options.get('site_mounts', []), list):
             raise ValidationError('site_mounts must be a list')
+        from .base import Mount
+        from ..contracts import validate_targets
         for entry in options.get('site_mounts', []):
             strict(entry, ('source','target','readonly'), 'site mount', ('source','target','readonly'))
-            from .base import Mount
-            from ..contracts import validate_targets
             Mount(entry['source'], entry['target'], entry['readonly'])
-            validate_targets([{'target':entry['target']}], concrete=True)
+        validate_targets((), concrete=True, runtime=settings)
 
     def __init__(self, settings):
         super().__init__(settings)
@@ -119,19 +183,21 @@ class SIFRuntimeBackend(RuntimeBackend):
             for child in ("home", "tmp", "var-tmp", "cache", "config", "work"):
                 (root / child).mkdir(mode=0o700)
             yield root
-        except BaseException:
             # Failed or interrupted scopes retain their files and admission evidence.
-            raise
-        else:
             if name in ("verification", "final-validation", "preparation-host", "resolver-host"):
                 label = {"verification": "test", "final-validation": "final", "preparation-host": "preparation", "resolver-host": "preparation"}[name]
-                self.finish_validation_admission(parent / (label + "-admission"))
+                self.finish_validation_admission(parent / (label + "-admission"), root)
             if (root.is_symlink() or not os.path.samestat(owned, root.stat())
                     or any(path.is_relative_to(root) for path in _host_mounts())):
                 raise ValidationError("Unconfirmed validation scratch ownership or mount: " + str(root))
             shutil.rmtree(root)
             if os.path.lexists(root):
                 raise ValidationError("Validation scratch cleanup incomplete: " + str(root))
+
+        finally:
+            launch = getattr(self, "_validation_launch", None)
+            if launch and launch["private"] == root:
+                self._validation_launch = None
 
     def validation_host_env(self, root):
         env = {
@@ -207,21 +273,31 @@ class SIFRuntimeBackend(RuntimeBackend):
         args = ["--no-mount", "hostfs,bind-paths,home,cwd,sys", "--home", str(private / "home") + ":/bpce-home"]
         for source, target, ro in binds:
             args += ["--bind", str(source) + ":" + target + (":ro" if ro else ":rw")]
+        # A receipt must match this launch even if control and observed
+        # files change together. The backend owns one setup session at a time.
+        self._validation_launch = dict(private=private, audit=audit, control=_validation_control(audit),
+                                       token=token, start=start)
         return token, args
 
-    def finish_validation_admission(self, audit):
+    def finish_validation_admission(self, audit, private):
         from ..disposable import _observed_namespaces, _read_observation
+        launch = getattr(self, "_validation_launch", None)
+        if not launch or launch["private"] != private or launch["audit"] != audit:
+            raise ValidationError("Missing validation launch for this scratch directory")
+        if _validation_control(audit) != launch["control"]:
+            raise ValidationError("Changed validation control inputs")
         observed = audit / "observed"
-        token = (audit / "control/token").read_text()
+        token, start = launch["token"], launch["start"]
+        env = _read_observation(observed, "environment.tsv", 64 * 1024)
         raw = _read_observation(observed, "mountinfo", 16 * 1024 * 1024)
-        if (_read_observation(observed, "accepted", 64) != (token + "\n").encode()
+        if (not raw or not env or hashlib.sha256(env).hexdigest() != launch["control"]["files"]["environment.tsv"]
+                or _read_observation(observed, "accepted", 64) != (token + "\n").encode()
                 or _read_observation(observed, "mountinfo.sha256", 80).strip() != hashlib.sha256(raw).hexdigest().encode()):
             raise ValidationError("Validation admission receipt mismatch")
         namespaces = _observed_namespaces(observed)
         # A synchronous runtime exit and an empty process group are complemented
         # by checking the actual private namespaces captured by the admission guard.
         from ..disposable import _source_id
-        start = int((audit / "control/launch-ticks").read_text())
         for entry in Path("/proc").iterdir():
             if not entry.name.isdecimal():
                 continue
@@ -233,10 +309,12 @@ class SIFRuntimeBackend(RuntimeBackend):
                 born = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[19])
                 if born < start - 1:
                     continue
-                if any(_source_id(entry / "ns" / n) == namespaces[n] for n in ("mnt", "pid")):
+                if any(_source_id(entry / "ns" / n) == namespaces[n] for n in ("mnt", "pid", "ipc")):
                     raise ValidationError("Validation namespace is still in use: " + entry.name)
             except (ProcessLookupError, FileNotFoundError):
                 continue
+        if _validation_control(audit) != launch["control"]:
+            raise ValidationError("Changed validation control during process release")
         atomic_json(audit / "release.json", {"namespaces": namespaces, "live_launch_namespace_users": 0, "launch_ticks": start})
 
     @contextmanager
@@ -304,9 +382,15 @@ class SIFRuntimeBackend(RuntimeBackend):
                    Path(str(log) + ".startup"), timeout, self.host_env())
 
     def resolve_image(self, base, timeout):
+        return self._resolve_image(base, timeout, offline=False)
+
+    def resolve_local_image(self, base, timeout):
+        return self._resolve_image(base, timeout, offline=True)
+
+    def _resolve_image(self, base, timeout, *, offline):
         from ..environment_snapshot import validate_environment_binding
         snapshot = validate_environment_binding(base)
-        image = self._resolve_base_image(base, timeout)
+        image = self._resolve_base_image(base, timeout, offline=offline)
         if snapshot is None:
             return image
         details = dict(image.details, environment_snapshot=snapshot,
@@ -315,7 +399,7 @@ class SIFRuntimeBackend(RuntimeBackend):
             details["overlay"] = base["overlay"]
         return ImageRef(image.kind, image.reference, image.identity, details)
 
-    def _resolve_base_image(self, base, timeout):
+    def _resolve_base_image(self, base, timeout, *, offline):
         if isinstance(base.get("managed"), dict):
             from ..image_store import verify_managed
             verified = verify_managed(base)
@@ -323,84 +407,99 @@ class SIFRuntimeBackend(RuntimeBackend):
                 return self._managed_oci(base, verified, timeout)
         if base.get("kind") == "sif":
             path = Path(base["source"])
-            if not path.is_file() or sha256(path) != base["sif_sha256"]:
+            if not path.is_file():
                 raise ValidationError("Pinned local SIF has changed")
-            return self._reference(path)
+            image = self._reference(path)
+            if image.details["sif_sha256"] != base["sif_sha256"]:
+                raise ValidationError("Pinned local SIF has changed")
+            return image
         uri = oci_reference(base)
-        cache = self.image_cache
-        cache.mkdir(parents=True, exist_ok=True)
-        # Preserve the original Apptainer cache key and verification metadata.
+        # Keep the original key and metadata. An offline lookup never has a
+        # registry operation available, including after waiting for a writer.
         key = identity({"uri": base["uri"], "platform": base.get("platform")})
+
+        def pull(target):
+            subprocess.run([self.executable, "pull", target, "docker://" + uri],
+                           check=True, env=self.host_env(), timeout=timeout)
+
+        return self._cached_sif(key, {"uri": base["uri"]}, None if offline else pull, timeout)
+
+    def _cached_sif(self, key, binding, convert, timeout):
+        """Serialize lookup and publication of a derived image and its binding."""
+        from ..resource_acquisition import resource_lock
+        cache = self.image_cache
         sif, metadata = cache / (key + ".sif"), cache / (key + ".json")
-        with open(cache / (key + ".lock"), "a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with resource_lock(cache / (key + ".lock"), timeout):
+            for entry in (sif, metadata):
+                if entry.is_symlink() or (entry.exists() and not entry.is_file()):
+                    raise ValidationError("SIF cache entry must be a regular file: " + str(entry))
             if sif.exists():
                 if not metadata.is_file():
                     raise ValidationError("Existing image has no verification metadata")
-                saved = json.loads(metadata.read_text())
-                if saved["uri"] != base["uri"] or saved["sif_sha256"] != sha256(sif):
+                try:
+                    saved = strict_json(metadata.read_bytes())
+                except (ValueError, RecursionError) as exc:
+                    raise ValidationError("Invalid SIF cache metadata: " + str(exc)) from exc
+                if not isinstance(saved, dict) or not isinstance(saved.get("sif_sha256"), str):
+                    raise ValidationError("Invalid SIF cache verification metadata")
+                image = self._reference(sif)
+                if (any(saved.get(field) != value for field, value in binding.items())
+                        or saved["sif_sha256"] != image.details["sif_sha256"]):
+                    if "source" in binding:
+                        raise ValidationError("Cached managed-OCI SIF identity changed")
                     raise ValidationError("Cached SIF has changed")
-                return self._reference(sif)
-            fd, temporary = tempfile.mkstemp(prefix=".pull-", suffix=".sif", dir=cache)
-            os.close(fd)
-            os.unlink(temporary)
-            try:
-                subprocess.run([self.executable, "pull", temporary, "docker://" + uri],
-                               check=True, env=self.host_env(), timeout=timeout)
-                digest = sha256(temporary)
-                os.rename(temporary, sif)
-                atomic_json(metadata, {"uri": base["uri"], "sif_sha256": digest})
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
-        return self._reference(sif)
+                return image
+            if metadata.exists():
+                raise ValidationError("SIF cache is incomplete: metadata without image")
+            if convert is None:
+                raise ValidationError("OFFLINE_IMAGE_MISSING: run online workspace setup first")
+
+            # Site launchers distinguish new pull/build targets from retained
+            # SIFs by basename. Keep that contract in the private staging area.
+            prefix = ".pull-" if "uri" in binding else ".oci-build-"
+            with tempfile.TemporaryDirectory(prefix=prefix, dir=cache) as directory:
+                temporary = Path(directory) / (Path(directory).name + ".sif")
+                convert(str(temporary))
+                if temporary.is_symlink() or not temporary.is_file():
+                    raise ValidationError("Converted SIF must be a regular file")
+                created = temporary.stat()
+                try:
+                    os.link(temporary, sif, follow_symlinks=False)
+                except FileExistsError as exc:
+                    raise ValidationError("SIF cache destination already exists") from exc
+                try:
+                    image = self._reference(sif)
+                    atomic_json(metadata, dict(binding, sif_sha256=image.details["sif_sha256"]))
+                except BaseException:
+                    # Roll back just our own link. A concurrent replacement is
+                    # never evidence for this transaction and is never removed.
+                    if sif.exists() and os.path.samestat(sif.lstat(), created):
+                        sif.unlink()
+                    raise
+                return image
 
     def _managed_oci(self, base, verified, timeout):
         # Conversion uses retained local bytes, not the original registry.
         # The derived SIF cache is not the authoritative store; its exact hash
         # and the original OCI identity are both observed in CER.
-        cache = self.image_cache
-        cache.mkdir(parents=True, exist_ok=True)
         version = self.version()
         descriptor = {"stored_digest": verified["root_digest"],
                       "manifest_digest": verified["manifest_digest"],
                       "platform": base["platform"], "runtime": self.name, "version": version}
         key = identity(descriptor)
-        sif, metadata = cache / (key + ".sif"), cache / (key + ".json")
-        with open(cache / (key + ".lock"), "a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if sif.exists():
-                if not metadata.is_file():
-                    raise ValidationError("Cached managed-OCI SIF has no verification metadata")
-                saved = json.loads(metadata.read_text())
-                if saved.get("source") != descriptor or saved.get("sif_sha256") != sha256(sif):
-                    raise ValidationError("Cached managed-OCI SIF identity changed")
-            else:
-                fd, temporary = tempfile.mkstemp(prefix=".oci-build-", suffix=".sif", dir=cache)
-                os.close(fd); os.unlink(temporary)
-                try:
-                    from ..image_store import selected_layout
-                    with tempfile.TemporaryDirectory(prefix="oci-view-", dir=cache) as view_root:
-                        view = selected_layout(verified, Path(view_root) / "layout")
-                        subprocess.run([self.executable, "build", temporary, "oci:" + str(view)],
-                                       check=True, timeout=timeout, env=self.host_env())
-                    digest = sha256(temporary)
-                    os.rename(temporary, sif)
-                    atomic_json(metadata, {"source": descriptor, "sif_sha256": digest})
-                finally:
-                    if os.path.exists(temporary): os.unlink(temporary)
-        image = self._reference(sif)
+
+        def build(target):
+            from ..image_store import selected_layout
+            with tempfile.TemporaryDirectory(prefix="oci-view-", dir=self.image_cache) as view_root:
+                view = selected_layout(verified, Path(view_root) / "layout")
+                subprocess.run([self.executable, "build", target, "oci:" + str(view)],
+                               check=True, timeout=timeout, env=self.host_env())
+
+        # Managed OCI conversion uses retained local blobs, including offline.
+        image = self._cached_sif(key, {"source": descriptor}, build, timeout)
         return ImageRef(image.kind, image.reference, image.identity,
                         dict(image.details, managed_source=True, source_oci_digest=verified["root_digest"],
                              source_manifest_digest=verified["manifest_digest"], conversion=descriptor))
-
-    def resolve_local_image(self, base, timeout):
-        if base.get("kind") == "oci" and not isinstance(base.get("managed"), dict):
-            key = identity({"uri": base["uri"], "platform": base.get("platform")})
-            if not (self.image_cache / (key + ".sif")).is_file():
-                raise ValidationError("OFFLINE_IMAGE_MISSING: run online workspace setup first")
-        # Managed OCI conversion uses retained local blobs, not the network.
-        return self.resolve_image(base, timeout)
 
     def load_prepared_image(self, base, prepared, timeout):
         if prepared.get("kind") != "sif":
@@ -571,13 +670,18 @@ class SIFRuntimeBackend(RuntimeBackend):
             with (root / "apptainer.conf").open("xb") as stream:
                 stream.write(data)
             (root / "apptainer.conf").chmod(0o400)
+            self.disposable_owned_roots[event["invocation_id"]]["inputs"]["apptainer.conf"] = config["sha256"]
         work = root / "workdir"
         work.mkdir(mode=0o700)
         for name in ("tmp", "var_tmp"):
             directory = work / name
             directory.mkdir(mode=0o700)
             info = directory.stat()
-            (root / "control" / (name + ".id")).write_text(f"{info.st_dev}:{info.st_ino}\n")
+            receipt = f"{info.st_dev}:{info.st_ino}\n".encode("ascii")
+            key = "control/" + name + ".id"
+            with (root / key).open("xb") as stream:
+                stream.write(receipt)
+            self.disposable_owned_roots[event["invocation_id"]]["inputs"][key] = hashlib.sha256(receipt).hexdigest()
         env = self.host_env()
         if event["rootfs"]["driver"] != "ext3":
             return
@@ -609,7 +713,8 @@ class SIFRuntimeBackend(RuntimeBackend):
         if not self.settings.get("backend_options", {}).get("rootfs"):
             yield
             return
-        from ..disposable import finish_admission, prepare_admission, release_admission_root, retain_requested, timed_stage
+        from ..disposable import (_check_inputs, finish_admission, prepare_admission,
+                                  release_admission_root, retain_requested, timed_stage)
         key = tuple(command)
         if key not in self.pending or self.active_disposable_event is not None:
             raise ValidationError("Unknown, reused or overlapping disposable SIF invocation")
@@ -622,6 +727,7 @@ class SIFRuntimeBackend(RuntimeBackend):
                 root = prepare_admission(self, request)
                 self.disposable_host_cwd = root
                 self._create_disposable(root, event)
+                _check_inputs(self, request, root)
             event["state"] = "prepared"
             self._persist_disposable()
             self.active_disposable_event = event

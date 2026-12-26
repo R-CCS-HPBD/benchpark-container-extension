@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolve saved System declarations and benchmark requirements into plain data."""
 from pathlib import Path
-import re
 
 from benchpark_integration.api import (ConfigurationContribution, ResourceSpec, SoftwareProvider, plain)
 from benchpark_integration.source_repository import capture_for_experiment
 from . import __version__
 from .requirements import scan_requirements
 from .image_selection import select_image, select_runtime
-from .contracts import (base_tools, validate_targets, PREPARATION_POLICY,
+from .contracts import (base_tools, execution_timeout, validate_targets, PREPARATION_POLICY,
                         preparation_needs, validate_environment)
 from .artifacts import pin_external_artifacts
 from .artifact_mapping import expand_variant_template, load_artifact_mapping, resolve_artifact_reference
 from .provenance import source_provenance
-from .reproducibility import validate_inputs
+from .reproducibility import bind_download, validate_resolved_inputs
 from .util import ValidationError, check_no_secrets, inside, safe_name, sha256, strict
 
 
@@ -107,8 +106,9 @@ def resolve(context):
     setup_lifecycle = q["schema_version"] == 3
     strict(q, ("schema_version", "default_image", "default_release", "requirements", "artifacts", "executables",
                "variables", "environment", "protected_packages", "smoke_imports", "timeout_seconds", "setup_scripts", "image_tools", "image_accelerator", "parallel", "profiler",
-               "setup", "base_candidates", "image_build", "image_publish", "benchmark_recipe"),
+               "setup", "base_candidates", "image_build", "image_publish", "benchmark_recipe", "gpu_count"),
            "Experiment", ("schema_version", "executables"))
+    execution_timeout(q.get("timeout_seconds", 3600))
     recipe_selected = "benchmark_recipe" in q
     recipe_path = q.get("benchmark_recipe")
     if not recipe_selected and not {"default_image", "default_release"} <= q.keys():
@@ -121,9 +121,18 @@ def resolve(context):
         if "setup" in q:
             strict(q["setup"], ("offline", "timeout_seconds"), "setup")
             setup_options.update(q["setup"])
-        if "base_candidates" in q and not recipe_selected:
-            from .image_selection import select_base_candidate
-            q = select_base_candidate(s, q, variants)
+    runtime, runtime_selection = select_runtime(s, variants)
+    from .resource_limits import resource_policy
+    saved = None
+    if "resource_limits" not in s and s.get("schema_version") == 3 and context.system_root:
+        from .saved_resources import saved_allocation
+        saved = saved_allocation(context.system_root)
+        if saved is not None:
+            s["resource_limits"] = saved[0]
+    limits = resource_policy(s, q, plain(context.explicit))
+    if "base_candidates" in q and not recipe_selected:
+        from .image_selection import select_base_candidate
+        q = select_base_candidate(s, q, variants, runtime=runtime)
     from .image_selection import choice
     if recipe_selected:
         from .stack_contract import STACK_SELECTOR
@@ -134,7 +143,6 @@ def resolve(context):
         # rebuild it using the profile's recipe or publish under its identity.
         q.pop("image_build", None)
         q.pop("image_publish", None)
-    runtime, runtime_selection = select_runtime(s, variants)
     if setup_lifecycle and "setup_timeout_floor_seconds" in s:
         from .contracts import validate_setup_timeout
         # A site minimum cannot turn an invalid request into a valid plan.
@@ -183,8 +191,9 @@ def resolve(context):
     if "image_publish" in q:
         from .catalog_publication import freeze_publication
         image_publish = freeze_publication(q["image_publish"])
-    if image_build is not None and image.get("environment_snapshot") is not None:
-        raise ValidationError("Image construction from composite Base+Overlay is not supported; select a plain Base")
+    from .contracts import validate_build_source
+    validate_build_source(image, build=image_build is not None or benchmark_build is not None,
+                          publish=image_publish is not None)
     tools = benchmark_build["tools"] if benchmark_build else (image_build["tools"] if image_build else image["tools"])
     preparation = dict(q)
     if recipe_selected and image_build is not None:
@@ -201,8 +210,6 @@ def resolve(context):
                    accelerator_selection["accelerator"])
             )
     req = q.get("requirements", [])
-    if not isinstance(req, list) or not all(isinstance(x, str) for x in req):
-        raise ValidationError("requirements must be a list of source-relative files")
     # Legacy Apps retain their original source snapshot. The opt-in Recipe path
     # captures its actual experiment-side closure after resolving common assets.
     source_snapshot = None if recipe_selected else capture_for_experiment(root, context.name)
@@ -231,7 +238,7 @@ def resolve(context):
 
     # New primary path: logical artifact IDs are resolved independently of
     # Benchpark System through BPCE_ARTIFACT_CONFIG.
-    artifact_mapping, artifact_mapping_provenance = load_artifact_mapping()
+    artifact_mapping = artifact_mapping_provenance = None
 
     # Legacy compatibility only. Existing Systems that still provide
     # artifact_roots continue to work, but new Systems do not place user/site
@@ -258,27 +265,13 @@ def resolve(context):
         if a["kind"] in ("result", "log", "temporary", "cache"):
             if any(key in a for key in ("artifact", "root", "path", "source", "acquire")):
                 raise ValidationError("Writable artifacts use private per-attempt directories")
-            if a.get("readonly", False):
+            if a.get("readonly", False) is not False:
                 raise ValidationError("Output cannot be read-only")
             b.update(readonly=False, location="attempt")
         elif "acquire" in a:
             if not setup_lifecycle:
                 raise ValidationError("Public input acquisition requires Experiment schema_version=3")
-            if any(k in a for k in ("source", "root", "path", "artifact")) or a.get("readonly", True) is not True:
-                raise ValidationError("Acquired inputs are read-only and cannot also use local mappings")
-            from .resource_acquisition import validate_source
-            source = validate_source(a["acquire"])
-            if source["type"] == "https":
-                if a.get("sha256", source["sha256"]) != source["sha256"]:
-                    raise ValidationError("Acquired input hash differs from source declaration")
-                b["sha256"] = source["sha256"]
-            else:
-                declared_revision = expand_variant_template(a.get("revision", source["revision"]), variants,
-                                                            field="Artifact revision")
-                if declared_revision != source["revision"]:
-                    raise ValidationError("Acquired input revision differs from source declaration")
-                b["revision"] = source["revision"]
-            b.update(readonly=True, location="download")
+            b = bind_download(a, variants)
         elif "source" in a:
             if (
                 "artifact" in a
@@ -291,7 +284,7 @@ def resolve(context):
             if not p.is_file():
                 raise ValidationError("Fixed source artifacts must be files; use a System root for datasets")
             res = resource(p, "inputs/" + str(p.relative_to(root)))
-            if a.get("sha256") and a["sha256"] != res.sha256:
+            if "sha256" in a and a["sha256"] != res.sha256:
                 raise ValidationError("Source artifact checksum mismatch")
             resources.append(res)
             b.update(readonly=True, location="resource", resource=res.target, sha256=res.sha256)
@@ -307,6 +300,8 @@ def resolve(context):
                     "and must be read-only"
                 )
 
+            if artifact_mapping is None:
+                artifact_mapping, artifact_mapping_provenance = load_artifact_mapping()
             logical_id, mapped = resolve_artifact_reference(
                 a["artifact"],
                 variants,
@@ -382,7 +377,7 @@ def resolve(context):
             )
 
         artifacts.append(b)
-    validate_targets(artifacts, tools.values())
+    validate_targets(artifacts, tools.values(), runtime=runtime)
     if setup_lifecycle:
         # A private path can be absent at init only with an independently pinned
         # content identity. A revision alone does not identify local bytes.
@@ -396,7 +391,8 @@ def resolve(context):
         artifacts = [a if a.get("verify_at_setup") else pinned[a["name"]] for a in artifacts]
     else:
         artifacts = pin_external_artifacts(artifacts, variants)
-    validation = validate_inputs(root, req, artifacts, variants)
+    validation = validate_resolved_inputs(root, req, artifacts, variants,
+                                          {item.target: item.sha256 for item in resources})
     requirement_pins = validation["requirements"]["pins"]
     resources += [ResourceSpec(target="inputs/" + rel, source=str(root / rel), sha256=h)
                   for rel, h in validation["requirements"]["files"].items()]
@@ -422,9 +418,10 @@ def resolve(context):
     safe_name(executables[0], "executable")
     profiler_binding = None
     from os import environ as profiler_environ
-    if any(k in profiler_environ for k in ("BPCE_PROFILER_SELECTION",
-            "BPCE_PROFILER_CASE", "BPCE_PROFILER_STAGE_ROOT", "BPCE_PROFILER_PYTHON")):
-        if "profiler" in q and q["profiler"] != {"enabled": False}:
+    from .profiler_frontend import OPERATOR_OPTIONS
+    if any(k in profiler_environ for k in OPERATOR_OPTIONS):
+        if "profiler" in q and (not isinstance(q["profiler"], dict)
+                or set(q["profiler"]) != {"enabled"} or q["profiler"]["enabled"] is not False):
             raise ValidationError("Conflicting application/operator profiler declarations")
         from .profiler_frontend import stage_operator_selection
         profiler_binding, profiler_resources = stage_operator_selection(
@@ -437,12 +434,6 @@ def resolve(context):
             parallel=parallel)
         resources.extend(profiler_resources)
     protected = q.get("protected_packages", {})
-    if not isinstance(protected, dict):
-        raise ValidationError("protected_packages maps distribution name to import module")
-    for pkg, module in protected.items():
-        safe_name(pkg)
-        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", module):
-            raise ValidationError("Invalid import module")
     if recipe_selected:
         # Recipe fixed files plus explicitly selected common requirements,
         # setup scripts and source artifacts. All other dynamic helpers must be
@@ -488,7 +479,7 @@ def resolve(context):
     plan = {"schema_version": 2 if "environment_snapshot" in image else 1, "extension_version": __version__, "benchmark": context.name,
         "base": image, "runtime": runtime, "runtime_selection": runtime_selection,
         "accelerator_selection": accelerator_selection,
-        "image_selection": image_selection, "dependency_policy": PREPARATION_POLICY, "requirements": ["inputs/" + r for r in req],
+        "image_selection": image_selection, "dependency_policy": PREPARATION_POLICY, "requirements": ["inputs/" + str(Path(r)) for r in req],
         "setup_scripts": staged_setup_scripts,
         "source_provenance": source_provenance(root, setup_scripts),
         "requirement_pins": requirement_pins, "validation": validation,
@@ -499,6 +490,10 @@ def resolve(context):
         "explicit": plain(context.explicit), "provenance": plain(context.provenance),
         "export_variables": q.get("variables", []), "executables": executables,
         "timeout_seconds": q.get("timeout_seconds", 3600)}
+    if limits is not None:
+        plan["resource_limits"] = limits
+    if saved is not None:
+        plan["provenance"]["saved_allocation"] = saved[1]
     if image_build is not None:
         plan["image_build"] = image_build
     if stack_metadata is not None:

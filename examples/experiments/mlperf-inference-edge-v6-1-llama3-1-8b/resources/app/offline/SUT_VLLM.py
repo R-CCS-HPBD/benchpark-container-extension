@@ -94,10 +94,17 @@ class SUT:
         self.sample_counter = 0
         self.sample_counter_lock = threading.Lock()
 
-    def start(self):
-        # Create worker threads
+    def start(self, *, on_worker_failure=None):
+        def run():
+            try:
+                self.process_queries()
+            except BaseException:
+                if on_worker_failure is not None:
+                    on_worker_failure()
+                raise
+
         for j in range(self.num_workers):
-            worker = threading.Thread(target=self.process_queries)
+            worker = threading.Thread(target=run)
             worker.start()
             self.worker_threads[j] = worker
 

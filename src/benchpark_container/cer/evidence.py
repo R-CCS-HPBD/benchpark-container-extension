@@ -5,7 +5,7 @@ from pathlib import Path, PurePosixPath
 import copy
 import os
 import re
-from ..util import ValidationError, sha256
+from ..util import ValidationError, json_bytes, sha256, strict_json
 from .collectors.base import merge_additive, merge_file_metadata
 
 
@@ -110,10 +110,30 @@ def validate_files(directory, files):
                 or type(meta.get("bytes")) is not int or meta["bytes"] != expected["bytes"]
                 or meta["sha256"] != expected["sha256"]):
             raise ValidationError("Evidence content mismatch: " + name)
+        if "executable" in meta:
+            actual = bool((Path(directory) / name).stat().st_mode & 0o111)
+            if type(meta["executable"]) is not bool or meta["executable"] != actual:
+                raise ValidationError("CER recorded executable mode mismatch: " + name)
         for key in ("kind", "symlink_hops", "resolved_path"):
-            if meta.get(key) != expected.get(key):
+            if (key in meta) != (key in expected) or meta.get(key) != expected.get(key):
                 raise ValidationError("Evidence link mismatch: " + name)
     return files
+
+
+def validate_references(references, attempt_id, files):
+    """Every declared evidence contribution belongs to this attempt and inventory."""
+    if not isinstance(references, list):
+        raise ValidationError("Invalid CER evidence references")
+    for ref in references:
+        if (not isinstance(ref, dict) or not isinstance(ref.get("owner"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", ref["owner"])
+                or not isinstance(ref.get("scope"), dict)
+                or ("attempt_id" in ref["scope"] and ref["scope"]["attempt_id"] != attempt_id)
+                or not isinstance(ref.get("captured_at"), str)
+                or not isinstance(ref.get("files"), list)
+                or not all(isinstance(name, str) and name in files for name in ref["files"])
+                or len(set(ref["files"])) != len(ref["files"])):
+            raise ValidationError("Invalid CER evidence reference or attempt")
 
 
 def register_evidence(directory, record, contribution):
@@ -122,10 +142,17 @@ def register_evidence(directory, record, contribution):
     Call before finish_run. Final records are never reopened. Files must already
     exist below this attempt; references outside it belong in group Evidence.
     """
-    if (Path(directory) / "cer.json").exists():
-        raise ValidationError("Cannot append to a finalized CER")
-    if not isinstance(contribution, EvidenceContribution) or not re.fullmatch(r"[A-Za-z0-9_.-]+", contribution.owner):
-        raise ValidationError("Invalid evidence contribution owner")
+    from .collectors.publication import require_open
+    require_open(directory)
+    if (not isinstance(contribution, EvidenceContribution)
+            or not isinstance(contribution.files, dict) or not isinstance(contribution.observed, dict)):
+        raise ValidationError("Invalid evidence contribution")
+    try:
+        raw = json_bytes(vars(contribution))
+        if strict_json(raw) != vars(contribution):
+            raise ValueError("Lossy JSON conversion")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValidationError("Invalid evidence contribution JSON") from exc
     # Existing contributors may register SHA256/size without link annotations.
     # Preserve their expectations, but capture the link provenance before sealing.
     contributed_files = copy.deepcopy(contribution.files)
@@ -141,8 +168,12 @@ def register_evidence(directory, record, contribution):
     files = copy.deepcopy(record.get("files", {}))
     merge_additive(observed, contribution.observed)
     merge_file_metadata(files, contributed_files)
-    record["observed"], record["files"] = observed, files
-    references = record.setdefault("evidence_references", [])
     reference = {"owner": contribution.owner, "scope": copy.deepcopy(contribution.scope),
-                 "captured_at": contribution.captured_at, "files": sorted(contribution.files)}
-    if reference not in references: references.append(reference)
+                 "captured_at": contribution.captured_at, "files": sorted(contributed_files)}
+    references = record.get("evidence_references", [])
+    attempt_id = record.get("attempt_id")
+    validate_references(references, attempt_id, record.get("files", {}))
+    validate_references([reference], attempt_id, contributed_files)
+    if not any(json_bytes(reference) == json_bytes(item) for item in references):
+        references = [*references, reference]
+    record.update(observed=observed, files=files, evidence_references=references)

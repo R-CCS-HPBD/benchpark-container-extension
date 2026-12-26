@@ -5,8 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .util import ValidationError, identity
-from .profiler_interop import inspect_capture, _file
+from .util import ValidationError, execution_environment, identity
+from .profiler_interop import inspect_capture, _file, _load
 from .profiler_co_capture import verify_composed_binding
 from .profiler_co_capture_approval import (
     _read_request, _read, _validate_local_plan, _validate_workload, _resolve_approval)
@@ -43,10 +43,10 @@ def verify_co_capture_evidence(spec, resources, attempt, prepared):
         "request_sha256":identity(request),"decision":"APPROVED",
         "approval":approval,"approval_sha256":identity(approval)}
     decision=_resolve_approval(selection,launch,plan,policy)
-    if decision!={"decision":"APPROVED","approval":approval}:
+    if identity(decision) != identity({"decision":"APPROVED","approval":approval}):
         raise ValidationError("Owner approval readback differs")
     response = _read(attempt,path.relative_to(attempt).as_posix())
-    if response != expected:
+    if identity(response) != identity(expected):
         raise ValidationError("Owner approval evidence differs")
 
     entries = {e["capture_id"]:e for e in layout["captures"]}
@@ -59,7 +59,7 @@ def verify_co_capture_evidence(spec, resources, attempt, prepared):
     for cid,entry in entries.items():
         d = decorations[cid]
         job = jobs[cid]
-        if (d.job != job or d.job_sha256 != identity(job)
+        if (identity(d.job) != identity(job) or d.job_sha256 != identity(job)
                 or Path(d.host_job)!=attempt/"profiler-prepared"/cid/"job.json"
                 or Path(d.host_output)!=attempt/"profiler"/cid
                 or job["context"]["attempt_id"]!=attempt.name):
@@ -124,7 +124,7 @@ def verify_group_relationships(selection,layout,attempt,primary,records):
         [sys.executable,"-I","-S","-B","-c",_GROUP_VERIFY,
          str(worker),str(Path(attempt)/"profiler"),primary],
         input=json.dumps(records),
-        capture_output=True,text=True,timeout=60)
+        env=execution_environment(), capture_output=True,text=True,timeout=60)
     if result.returncode or result.stdout.strip()!="VERIFIED":
         raise ValidationError("Composed evidence verification failed: "+
                               result.stderr[-2000:])
@@ -170,7 +170,7 @@ def collect_co_capture(spec, resources, attempt, record, prepared, *,
             owner_paths=channel if cid==primary else ())
 
     registered = candidate["observed"]["profiler"]["captures"]
-    if registered != references:
+    if identity(registered) != identity(references):
         raise ValidationError("CER capture membership differs")
 
     group = {
@@ -186,7 +186,8 @@ def collect_co_capture(spec, resources, attempt, record, prepared, *,
         "plan_sha256":observations[primary]["co_capture"]["plan_sha256"],
     }
 
-    candidate["observed"]["profiler"]["co_capture"] = group
+    # Keep the pending Owner reference independent of the mutable CER.
+    candidate["observed"]["profiler"]["co_capture"] = deepcopy(group)
 
     paths = set(channel)
     for item in candidate["evidence_references"]:
@@ -214,7 +215,7 @@ def link_co_capture(attempt, prepared, registration, *, receipt_directory):
     root = Path(attempt).resolve()
     cer = _file(root,"cer.json")
     checksum = sha256(cer)
-    sealed = json.loads(cer.read_text())
+    sealed = _load(cer)
     unsigned = dict(sealed)
     if unsigned.pop("record_sha256",None)!=identity(unsigned):
         raise ValidationError("Invalid sealed CER identity")
@@ -223,8 +224,8 @@ def link_co_capture(attempt, prepared, registration, *, receipt_directory):
     references = registration["references"]
     group = registration["group"]
 
-    if (profiler["captures"]!=references
-            or profiler["co_capture"]!=group
+    if (identity(profiler["captures"]) != identity(references)
+            or identity(profiler["co_capture"]) != identity(group)
             or set(references)!=set(prepared["decorations"])
             or sorted(references)!=group["capture_ids"]):
         raise ValidationError("Sealed composed membership differs")
@@ -243,6 +244,23 @@ def link_co_capture(attempt, prepared, registration, *, receipt_directory):
         raise ValidationError("Owner approval evidence not registered")
 
     validate_files(root,{p:sealed["files"][p] for p in files})
+
+    pending = _read_request(prepared, sealed["resolved"], allow_existing_response=True)
+    if pending is None:
+        raise ValidationError("Missing Owner approval request")
+    request, plan, path = pending
+    response = _read(root, path.relative_to(root).as_posix())
+    launch = prepared["launch"]
+    expected = {
+        "schema_version": 1, "status": "VERIFIED", "capture_ids": sorted(launch["jobs"]),
+        "logical_workload_invocations": 1, "primary_capture_id": launch["primary_capture_id"],
+        "jobs_sha256": launch["jobs_sha256"], "launch_sha256": prepared["launch_sha256"],
+        "plan_sha256": identity(plan), "request_sha256": identity(request),
+        "response_sha256": identity(response),
+    }
+    if (identity(group) != identity(expected) or response.get("decision") != "APPROVED"
+            or response.get("request_sha256") != expected["request_sha256"]):
+        raise ValidationError("Sealed composed membership differs from approval")
 
     if sha256(cer)!=checksum:
         raise ValidationError("CER changed before link publication")

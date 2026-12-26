@@ -9,6 +9,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 import re
+import stat
 
 API_VERSION = 1
 NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
@@ -37,17 +38,14 @@ def _load(ep):
         provider = ep.load()()
     except Exception as exc:
         raise PluginError("Cannot load selected plugin %s: %s" % (ep.name, exc)) from exc
-    if getattr(provider, "api_version", None) != API_VERSION:
+    version = getattr(provider, "api_version", None)
+    if type(version) is not int or version != API_VERSION:
         raise PluginError("Unsupported plugin API: " + ep.name)
     return provider
 
 
 def invoke(event, keys, default=None, **context):
-    """Coalesce feature aliases to one explicit coordinator; never last-wins.
-
-    A coordinator can compose multiple feature plugins. Independent coordinators
-    claiming the same invocation are an error, not an implicit ordering policy.
-    """
+    """Aliases may share one coordinator. Never order independent coordinators."""
     names = sorted(set(keys))
     if not names:
         return default
@@ -64,22 +62,32 @@ def invoke(event, keys, default=None, **context):
     return provider.handle(event, context)
 
 
-def owners_at(*roots):
-    """Read generic routing markers before a destructive workspace operation.
+def _fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate routing field")
+    return result
 
-    Preserve v0.5.2's marker spelling for existing initialized experiments.
-    Missing selected providers MUST NOT make these directories native again.
-    """
+
+def owners_at(*roots):
+    """Only an absent state directory permits native workspace replacement."""
     owners = set()
     for root in roots:
-        path = Path(root) / ".benchpark-extensions" / "manifest.json"
-        if not path.exists() and not path.is_symlink():
-            continue
+        state = Path(root) / ".benchpark-extensions"
+        path = state / "manifest.json"
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))["owners"]
+            try:
+                mode = state.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode) or not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError("Expected a local directory and regular file")
+            value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_fields)["owners"]
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise PluginError("Invalid plugin routing marker: " + str(path)) from exc
-        if not isinstance(value, list) or not value or not all(isinstance(x, str) and NAME.fullmatch(x) for x in value):
+        if (not isinstance(value, list) or not value
+                or not all(isinstance(x, str) and NAME.fullmatch(x) for x in value)
+                or len(value) != len(set(value))):
             raise PluginError("Invalid plugin owner list: " + str(path))
         owners.update(value)
     return sorted(owners)
@@ -120,17 +128,23 @@ def print_extension_help():
         print("Installed experiment features: " + ", ".join("+" + n for n in features))
 
 
+def _repositories():
+    candidates = entries("benchpark.repositories.v1")
+    for name, matches in sorted(candidates.items()):
+        if len(matches) != 1:
+            raise PluginError("Conflicting repository providers: " + name)
+        yield name, matches[0]
+
+
 def repository_config(repositories, config_dir):
     """Generic data-only repository contribution port; no Core config writes."""
-    candidates = entries("benchpark.repositories.v1")
+    candidates = list(_repositories())
     if not candidates:
         return repositories
     # JSON copying prevents a failing provider from mutating native config.
     result = json.loads(json.dumps(repositories, allow_nan=False))
-    for name, matches in sorted(candidates.items()):
-        if len(matches) != 1:
-            raise PluginError("Conflicting repository providers: " + name)
-        provider = _load(matches[0])
+    for name, entry in candidates:
+        provider = _load(entry)
         try:
             result = provider.handle("repositories", {
                 "repositories": result, "config_dir": str(config_dir)})
@@ -141,15 +155,14 @@ def repository_config(repositories, config_dir):
             raise PluginError("Repository provider %s: %s" % (name, exc)) from exc
     return result
 
+
 def repository_entries(kind, directory, include_external=True):
     """Optional external object directories for native accounting/list loops."""
     result = [[p.name, str(directory)] for p in sorted(Path(directory).iterdir())]
     if not include_external: return [(name, Path(parent)) for name, parent in result]
-    for name, matches in sorted(entries("benchpark.repositories.v1").items()):
-        if len(matches) != 1:
-            raise PluginError("Conflicting repository providers: " + name)
+    for name, entry in _repositories():
         try:
-            result = _load(matches[0]).handle("repository_entries", {
+            result = _load(entry).handle("repository_entries", {
                 "kind": kind, "entries": result})
             if not isinstance(result, list) or not all(
                     isinstance(x, (tuple, list)) and len(x) == 2 and
@@ -158,24 +171,31 @@ def repository_entries(kind, directory, include_external=True):
         except Exception as exc:
             raise PluginError("Repository provider %s: %s" % (name, exc)) from exc
     return [(name, Path(parent)) for name, parent in result]
+
+
+def _row(value, *, indent=False):
+    if indent and isinstance(value, str):
+        value = value.removeprefix("\t")
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
 def repository_list_groups(kind, collection, native_benchmarks=()):
     """Partition accounting output for presentation; resolution stays unified."""
     if kind not in ("benchmarks", "experiments"):
         raise PluginError("Unsupported repository list kind: " + str(kind))
     original, claimed, groups = list(collection), set(), []
-    for name, matches in sorted(entries("benchpark.repositories.v1").items()):
-        if len(matches) != 1:
-            raise PluginError("Conflicting repository providers: " + name)
+    for name, entry in _repositories():
         try:
-            group = _load(matches[0]).handle("repository_list_group", {"kind": kind, "collection": list(original), "native_benchmarks": list(native_benchmarks)})
+            group = _load(entry).handle("repository_list_group", {"kind": kind, "collection": list(original), "native_benchmarks": list(native_benchmarks)})
             if group is None: continue
             if not isinstance(group, dict) or not {"label", "items"} <= set(group) or set(group) - {"label", "items", "display"}: raise ValueError("Repository list group must contain label/items and optional display")
             label, items = group["label"], group["items"]
-            if not isinstance(label, str) or not label.strip() or not isinstance(items, list) or not all(isinstance(x, str) for x in items): raise ValueError("Invalid repository list group")
+            if not _row(label) or not isinstance(items, list) or not all(map(_row, items)):
+                raise ValueError("Invalid repository list group")
             if len(items) != len(set(items)) or any(x not in original for x in items) or claimed.intersection(items): raise ValueError("Repository list group contains duplicate/unknown/claimed items")
             display = group.get("display", {})
             if (not isinstance(display, dict) or (display and set(display) != set(items))
-                    or any(not isinstance(v, str) or not v.strip() for v in display.values())):
+                    or not all(map(_row, display.values()))):
                 raise ValueError("Invalid repository display mapping")
             displayed = [display.get(item, item) for item in items]
             if len(displayed) != len(set(displayed)):
@@ -192,19 +212,17 @@ def repository_accounting(kind, source_root, **context):
     # Providers can contribute to the same heading. Validate each contribution
     # before collecting its rows in provider order.
     groups, claimed = {}, set()
-    for name, matches in sorted(entries("benchpark.repositories.v1").items()):
-        if len(matches) != 1:
-            raise PluginError("Conflicting repository providers: " + name)
+    for name, entry in _repositories():
         try:
-            result = _load(matches[0]).handle("repository_accounting", dict(
+            result = _load(entry).handle("repository_accounting", dict(
                 context, kind=kind, source_root=source_root))
             if result is None:
                 continue
             if not isinstance(result, dict) or set(result) != {"label", "items"}:
                 raise ValueError("Expected additional label/items")
             label, items = result["label"], result["items"]
-            if (not isinstance(label, str) or not label.strip() or
-                    not isinstance(items, list) or not all(isinstance(x, str) for x in items)):
+            if (not _row(label) or not isinstance(items, list)
+                    or not all(_row(item, indent=kind == "modifiers") for item in items)):
                 raise ValueError("Invalid additional accounting output")
             if len(set(items)) != len(items) or claimed.intersection(items):
                 raise ValueError("Duplicate external accounting items")
@@ -217,12 +235,7 @@ def repository_accounting(kind, source_root, **context):
 
 
 def repository_binding(namespace, name):
-    """Resolve explicit qualified repository provenance, not a default feature.
-
-    Unqualified Benchpark native requests never invoke this port. A repository
-    provider must attest the exact namespace/object and the activation features.
-    Duplicate, malformed and missing lifecycle owners fail closed.
-    """
+    """Attest the exact repository object and its required lifecycle owners."""
     if namespace is None:
         return None
     if not isinstance(namespace, str) or not namespace or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", namespace):
@@ -230,11 +243,9 @@ def repository_binding(namespace, name):
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise PluginError("Invalid experiment repository object")
     selected = []
-    for provider_name, matches in sorted(entries("benchpark.repositories.v1").items()):
-        if len(matches) != 1:
-            raise PluginError("Conflicting repository providers: " + provider_name)
+    for provider_name, entry in _repositories():
         try:
-            value = _load(matches[0]).handle("repository_binding", {
+            value = _load(entry).handle("repository_binding", {
                 "kind": "experiments", "namespace": namespace, "name": name})
         except Exception as exc:
             raise PluginError("Repository binding %s: %s" % (provider_name, exc)) from exc
@@ -246,8 +257,8 @@ def repository_binding(namespace, name):
             raise PluginError("Repository binding identity mismatch: " + provider_name)
         features = value.get("features")
         if (not isinstance(features, list) or not features
-                or len(features) != len(set(features))
-                or any(not isinstance(f, str) or not NAME.fullmatch(f) for f in features)):
+                or any(not isinstance(f, str) or not NAME.fullmatch(f) for f in features)
+                or len(features) != len(set(features))):
             raise PluginError("Invalid repository feature declaration: " + provider_name)
         missing = set(features) - available()
         if missing:
@@ -262,19 +273,13 @@ def repository_binding(namespace, name):
 
 
 def concretize_request(*, name, variants, definition, build, namespace=None):
-    """Route only explicitly selected feature variants to a broker.
-
-    `definition(selection)` and `build(native, extra, state, selection)` are
-    narrow Core-owned operations, not live Spec/class handles. None means
-    unhandled, never a caught provider error. An empty software mapping or an
-    otherwise falsy concrete result is not confused with unhandled.
-    """
+    """Route explicit features via Core callbacks. Only None means unhandled."""
     binding = repository_binding(namespace, name)
     # A repository binding identifies *capabilities*, not a user-selected
     # execution mode.  A qualified name must not silently activate features.
     required = set(binding["features"]) if binding is not None else set()
     missing = sorted(feature for feature in required
-                     if tuple(variants.get(feature, ())) != (True,))
+                     if len(variants.get(feature, ())) != 1 or variants[feature][0] is not True)
     if missing:
         raise PluginError(
             "Qualified repository experiment %s.%s requires explicit %s"

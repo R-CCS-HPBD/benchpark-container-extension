@@ -12,15 +12,16 @@ from contextlib import ExitStack
 import locale
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import subprocess
 import time
 
-from .util import ValidationError, atomic_json
+from .util import ValidationError, atomic_json, strict_json
 from .backends.base import command_scope, prepared_command
-from .reproducibility_rules import canonical
+from .reproducibility_rules import (
+    ReproducibilityError, canonical, base_inventory, distribution_inventory, pin_inventory, protected_names)
 from .contracts import (base_tools, container_tools, executable_value, validate_targets,
                         validate_preparation, validate_environment, DEPENDENCY_POLICY, ROOT, INPUTS,
                         PYTHON_PREFIX, TOOLS_PREFIX, WORK)
@@ -35,7 +36,7 @@ class EnvironmentBuildError(RuntimeError):
 
 
 _INSPECT = r'''
-import hashlib, importlib, importlib.metadata, json, os, re, site, sys, pathlib
+import csv, hashlib, importlib, importlib.metadata, io, json, os, re, site, sys, pathlib
 sys.dont_write_bytecode = True
 def canonical(n): return re.sub(r"[-_.]+", "-", n).lower()
 def fhash(path):
@@ -49,25 +50,51 @@ search=None
 pth=[]
 bins=[]
 if mode!="environment":
-    root=pathlib.Path(sys.argv[3])
-    search=sorted({str(p.parent) for p in root.rglob("*.dist-info") if p.is_dir()})
-    pth=sorted(str(p) for p in root.rglob("*.pth"))
-    bins=sorted(str(p) for p in root.rglob("bin") if p.is_dir())
+    root=pathlib.Path(sys.argv[3]).resolve(strict=True)
+    if not root.is_dir(): raise ValueError("private prefix must be a directory")
+    def walk_error(error): raise error
+    sites=set()
+    for directory, dirs, files in os.walk(root, onerror=walk_error):
+        here=pathlib.Path(directory)
+        for entry in dirs + files:
+            child=here/entry
+            if child.is_symlink() and root not in child.resolve().parents:
+                raise ValueError("link outside private prefix")
+            if entry.endswith(".pth"): pth.append(str(child))
+            if entry.endswith(".dist-info"):
+                if child.is_symlink() or not child.is_dir():
+                    raise ValueError("invalid distribution metadata directory")
+                sites.add(str(here))
+        if "bin" in dirs: bins.append(str(here/"bin"))
+    search=sorted(sites)
+    bins.sort()
+    pth.sort()
 dists=importlib.metadata.distributions() if search is None else importlib.metadata.distributions(path=search)
 packages={}
 items=[]
 for d in dists:
     n=d.metadata.get("Name")
+    if search is not None and (not n or not d.version):
+        raise ValueError("incomplete distribution metadata")
     if not n: continue
     name=canonical(n); version=str(d.version)
     packages.setdefault(name,version)
     if search is not None:
         hashes=[]
-        for f in sorted(d.files or [], key=lambda x:str(x)):
-            p=d.locate_file(f)
-            try:
-                if p.is_file(): hashes.append(str(f)+"\0"+fhash(p))
-            except OSError: pass
+        # Some importlib versions filter nonexistent files. Read the
+        # original wheel inventory before checking coverage and scope.
+        record=d.read_text("RECORD")
+        if not record: raise ValueError("missing distribution file list")
+        listed=set()
+        for row in csv.reader(io.StringIO(record, newline=""), strict=True):
+            if len(row)!=3 or not row[0]: raise ValueError("invalid distribution file list")
+            if row[0] in listed: raise ValueError("duplicate path in distribution file list")
+            listed.add(row[0])
+        for f in sorted(listed):
+            p=pathlib.Path(d.locate_file(f)).resolve()
+            if root not in p.parents: raise ValueError("file outside private prefix")
+            if not p.is_file(): raise ValueError("distribution has a missing file")
+            hashes.append(str(f)+"\0"+fhash(p))
         h=hashlib.sha256("\n".join(hashes).encode()).hexdigest()
         items.append({"name":name,"version":version,"content_sha256":h})
 loaded={}
@@ -101,7 +128,10 @@ class _SessionPreparationPort:
 
     def run(self, command, timeout, environment, pwd, log, check, **options):
         try:
-            proc = self.session.run(command, timeout, environment, pwd,
+            # ExecutionRequest carries only strings. Match the ordinary
+            # backend conversion of already validated numeric declarations.
+            values = {k: str(v) for k, v in (environment or {}).items()}
+            proc = self.session.run(command, timeout, values, pwd,
                                     merge_output=log is not None, **options)
         except subprocess.TimeoutExpired as error:
             if log is not None:
@@ -155,6 +185,7 @@ def _container_run(rt, image, scratch, inputs, mounts, command, timeout,
                         error.stdout, error.stderr = stdout, stderr
                     raise
                 proc = subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
+                prepared.report_outcome(proc.returncode, "COMPLETED" if proc.returncode == 0 else "FAILED")
     finally:
         if stream is not None:
             stream.close()
@@ -193,7 +224,7 @@ def _capture(rt, image, scratch, inputs, mounts, command, timeout, environment, 
             'BASE_COMMAND_FAILED', {'command': argv, 'exit_code': proc.returncode, 'log': stem.name})
     if require_json:
         try:
-            data = json.loads(proc.stdout)
+            data = strict_json(proc.stdout)
         except (ValueError, TypeError) as error:
             raise EnvironmentBuildError('Invalid probe JSON; see ' + str(stem),
                 'BASE_PROBE_INVALID_JSON', {'log': stem.name}) from error
@@ -304,12 +335,15 @@ def validate_layer_inventory(base_packages, distributions, pins,
     if policy not in ('legacy-base-pip-prefix-v1', 'hashed-private-prefix-v1'):
         raise EnvironmentBuildError('Unknown Python dependency install policy',
                                     'UNKNOWN_DEPENDENCY_INSTALL_POLICY', {'policy': policy})
-    base = {canonical(k): str(v) for k, v in (base_packages or {}).items()}
-    fixed = {canonical(k): [str(x) for x in v] for k, v in (pins or {}).items()}
-    protected = {canonical(k) for k in (protected_packages or {})}
+    try:
+        base = base_inventory(base_packages)
+        fixed = pin_inventory(pins)
+        protected = protected_names({} if protected_packages is None else protected_packages)
+        resolved = distribution_inventory(distributions)
+    except ReproducibilityError as error:
+        raise EnvironmentBuildError(str(error), error.code, error.details) from error
     conflicts, unpinned, approved = [], [], []
-    for item in distributions:
-        name, version = canonical(item['name']), str(item['version'])
+    for name, version in resolved.items():
         pinned = version in fixed.get(name, [])
         if name in base:
             delta = {'name': name, 'base_version': base[name], 'layer_version': version}
@@ -331,17 +365,43 @@ def validate_layer_inventory(base_packages, distributions, pins,
             'unpinned_additions': unpinned}
 
 
+def _require_imports(observation, modules):
+    imports = observation.get("imports")
+    missing = [name for name in modules if not isinstance(imports, dict)
+               or not isinstance(imports.get(name), dict) or not imports[name]]
+    if missing:
+        raise EnvironmentBuildError("Missing import observations", "IMPORT_EVIDENCE_MISSING",
+                                    {"modules": missing})
+
+
+def _verify_locked_activation(packages, additions):
+    # Only distributions actually installed in this prefix are required.
+    # A marker or constraint in a lock alone does not request installation.
+    inactive = []
+    for item in additions:
+        name = canonical(item["name"])
+        observed = packages.get(name)
+        if observed != item["version"]:
+            inactive.append({"name": name, "layer_version": item["version"], "active_version": observed})
+    if inactive:
+        raise EnvironmentBuildError("Installed lock does not match active packages",
+                                    "INACTIVE_LOCKED_DISTRIBUTION", {"packages": inactive})
+
+
 def compare_observed_pins(packages, pins):
     """Report observed versions against declared version candidates.
 
     Static pins may include conditional requirements and constraints.
     Absence alone does not establish an installation failure.
     """
-    observed = {canonical(k): str(v) for k, v in packages.items()}
+    try:
+        observed = base_inventory(packages)
+        fixed = pin_inventory(pins)
+    except ReproducibilityError as error:
+        raise EnvironmentBuildError(str(error), error.code, error.details) from error
     rows = {}
-    for name, versions in sorted((pins or {}).items()):
-        name = canonical(name)
-        expected = sorted(set(str(v) for v in versions))
+    for name, versions in sorted(fixed.items()):
+        expected = sorted(set(versions))
         actual = observed.get(name)
         status = (
             'not-observed' if actual is None else
@@ -371,8 +431,12 @@ def _safe_log_name(index, relative):
 
 def _prefix_activation(info, before):
     sites, bins = info.get('prefix_sites', []), info.get('prefix_bins', [])
+    if not isinstance(sites, list) or not isinstance(bins, list):
+        raise EnvironmentBuildError("Expected lists of prefix paths", "INVALID_PREFIX_LAYOUT")
     for path in sites + bins:
-        if path != PYTHON_PREFIX and not path.startswith(PYTHON_PREFIX + '/'):
+        if (not isinstance(path, str) or any(c in path for c in ":\n\r\x00")
+                or path != str(PurePosixPath(path)) or ".." in PurePosixPath(path).parts
+                or (path != PYTHON_PREFIX and not path.startswith(PYTHON_PREFIX + '/'))):
             raise EnvironmentBuildError('Prefix layout escaped private install root', 'INVALID_PREFIX_LAYOUT')
     if info.get('pth_files'):
         raise EnvironmentBuildError('A requirement installed .pth activation that cannot be represented by the private prefix contract; put it in the Common Base or a setup script',
@@ -386,11 +450,35 @@ def _prefix_activation(info, before):
     }
 
 
+def _freeze_entry(value):
+    """Admit pins or recognizable credential-free direct references only."""
+    from .util import check_no_secrets, validate_https
+
+    name = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+    if re.fullmatch(name + r"==v?[0-9][A-Za-z0-9._+!-]*", value):
+        return True
+    match = re.fullmatch(r"(?:" + name + r" @ |-e )(\S+)", value)
+    if not match:
+        return False
+    location = match.group(1)
+    address, sep, fragment = location.partition("#")
+    if sep and not re.fullmatch(r"sha256=[a-fA-F0-9]{64}|egg=" + name, fragment):
+        return False
+    try:
+        check_no_secrets(address)
+        if any(c in address for c in "?#\\\x00"):
+            return False
+        if address.startswith(("file:///", "/")):
+            return True
+        validate_https(address.removeprefix("git+"))
+        return True
+    except ValueError:
+        return False
+
+
 def collect_pip_freeze(rt, image, scratch, inputs, mounts,
                        python, timeout, environment):
     """Observe the constructed Python environment without installing anything."""
-    from .util import check_no_secrets
-
     command = [python, '-m', 'pip', '--disable-pip-version-check',
                'freeze', '--all']
     result = {
@@ -422,19 +510,9 @@ def collect_pip_freeze(rt, image, scratch, inputs, mounts,
     omitted = 0
     for line in output.splitlines(keepends=True):
         value = line.rstrip('\r\n')
-        # A package version pin is not a credential assignment.
-        pin = re.fullmatch(
-            r'[A-Za-z0-9][A-Za-z0-9._-]*==v?[0-9][A-Za-z0-9._+!-]*',
-            value)
-        if not pin:
-            try:
-                check_no_secrets(value)
-                if '://' in value and (
-                        '?' in value or re.search(r'://[^/\s]*@', value)):
-                    raise ValidationError('Potential credential-bearing URL')
-            except ValueError:
-                omitted += 1
-                continue
+        if not _freeze_entry(value):
+            omitted += 1
+            continue
         lines.append(line)
 
     result['omitted_lines'] = omitted
@@ -472,6 +550,9 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
         with ExitStack() as stack:
             needs = validate_preparation(spec)
             result['required_tools'] = needs
+            result['pip_freeze'] = (
+                {'status': 'unavailable', 'reason': 'validation-incomplete'} if needs['python'] else
+                {'status': 'not-applicable', 'reason': 'python-not-requested'})
             from .contracts import execution_tools
             requested = execution_tools(spec)
             validate_environment(spec.get('environment', {}), needs['python'])
@@ -528,6 +609,7 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                 for package in protected:
                     if canonical(package) not in before['packages']:
                         raise EnvironmentBuildError('Required Base package is absent: ' + package, 'PROTECTED_BASE_MISSING')
+                _require_imports(before, protected.values())
                 base_path = before['path']
             else:
                 base_path = tools['path']
@@ -602,6 +684,10 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                     (attempt / 'pip-install.log').write_text('No additional Python requirements.\n')
             if final_session is not None:
                 stack.close()
+                # final_session moves the fixed layer into read-only storage.
+                # The old scratch path must never be used after this handoff.
+                if needs['pip']:
+                    result['prefix_identity'] = tree_identity(prefix)
                 rt, scratch = stack.enter_context(final_session(tools['shell']))
                 env.update(spec.get('environment', {}))
             if needs['pip']:
@@ -628,14 +714,11 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                 if delta:
                     raise EnvironmentBuildError('Additional requirements introduced dependency conflicts',
                                                 'DEPENDENCY_CHECK_FAILED', {'new_issues': delta})
-                result['prefix_identity'] = tree_identity(prefix)
+                if final_session is None:
+                    result['prefix_identity'] = tree_identity(prefix)
 
             result['runtime_environment'] = activation
 
-            result['pip_freeze'] = {
-                'status': 'not-applicable',
-                'reason': 'python-not-requested',
-            }
             if needs['python']:
                 result['phase'] = 'import-validation'
                 modules = list(dict.fromkeys(list(protected.values()) + spec.get('smoke_imports', [])))
@@ -644,25 +727,9 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                 result['constructed'] = after
                 result['requirement_comparison'] = compare_observed_pins(
                     after['packages'], spec.get('requirement_pins', {}))
-                result['pip_freeze'] = collect_pip_freeze(
-                    rt, image, scratch, inputs, mounts, python, timeout,
-                    dict(env, **activation))
-
-                freeze = result['pip_freeze']
-                text = freeze.pop('text', None)
-                if text is not None:
-                    payload = text.encode('utf-8')
-                    try:
-                        with (attempt / 'pip-freeze.txt').open('xb') as fp:
-                            fp.write(payload)
-                    except OSError as error:
-                        freeze.update(status='unavailable',
-                                      error_type=type(error).__name__)
-                    else:
-                        freeze.update(
-                            file='pip-freeze.txt',
-                            sha256=hashlib.sha256(payload).hexdigest(),
-                            bytes=len(payload))
+                _require_imports(after, modules)
+                if result.get("dependency_install_policy") == "hashed-private-prefix-v1":
+                    _verify_locked_activation(after["packages"], result["resolved_additions"])
                 for package, module in protected.items():
                     if (after['packages'].get(canonical(package)) != before['packages'][canonical(package)]
                             or after['imports'].get(module) != before['imports'].get(module)):
@@ -686,6 +753,29 @@ def prepare_environment(rt, image, scratch, inputs, mounts, spec, attempt, timeo
                         _capture(rt, image, scratch, inputs, mounts, argv, timeout, dict(env, **activation),
                                  attempt / ('benchmark-image-check-%d' % index))
                     result['benchmark_image_validation'] = {'status': 'passed', 'checks': len(recipe_checks)}
+            # A timeout during private collection may close the worker. Do it
+            # only after all required validation and construction commands.
+            if needs["python"]:
+                result["phase"] = "pip-freeze"
+                result['pip_freeze'] = collect_pip_freeze(
+                    rt, image, scratch, inputs, mounts, python, timeout,
+                    dict(env, **activation))
+
+                freeze = result['pip_freeze']
+                text = freeze.pop('text', None)
+                if text is not None:
+                    payload = text.encode('utf-8')
+                    try:
+                        with (attempt / 'pip-freeze.txt').open('xb') as fp:
+                            fp.write(payload)
+                    except OSError as error:
+                        freeze.update(status='unavailable',
+                                      error_type=type(error).__name__)
+                    else:
+                        freeze.update(
+                            file='pip-freeze.txt',
+                            sha256=hashlib.sha256(payload).hexdigest(),
+                            bytes=len(payload))
             result.update(state='ready', phase='complete',
                           software_preparation='completed' if any((spec.get('setup_scripts'), needs['python']))
                           else 'not-requested')
