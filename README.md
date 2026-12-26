@@ -1,6 +1,7 @@
 # Benchpark Container Extension
 
-Run a benchmark in a container with the usual Benchpark and Ramble commands.
+This project extends [Benchpark](https://github.com/LLNL/benchpark) so you can
+run benchmarks in containers using the standard Benchpark and Ramble commands.
 Select `+container` to use the extension. Experiments without it keep their
 native software manager. A **Container Execution Record (CER)**
 lets you inspect the inputs, execution conditions and outcome of a container
