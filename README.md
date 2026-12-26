@@ -1,114 +1,173 @@
 # Benchpark Container Extension
 
-Run container benchmarks with the usual Benchpark and Ramble commands.
-Select `+container` for a container run. Experiments without it keep the
-native software manager. Each container attempt records its inputs,
-execution environment and outcome in a Container Execution Record (CER).
+Run a benchmark in a container with the usual Benchpark and Ramble commands.
+Select `+container` to use the extension. Experiments without it keep their
+native software manager. A **Container Execution Record (CER)**
+lets you inspect the inputs, execution conditions and outcome of a container
+attempt.
+
+**Get started** · [Prerequisites](#prerequisites) · [Install](#install) · [Choose a system](#choose-a-system) · [Choose an example](#choose-an-example) · [Prepare and run](#prepare-and-run) · [Check results](#check-results)
+
+**Reference** · [Execution records](#execution-records) · [External inputs](#external-inputs) · [Additional benchmarks](#additional-benchmarks) · [Image catalog](#image-catalog) · [Integration](#integration) · [License](#license) · [Acknowledgments](#acknowledgments)
 
 [install.sh](install.sh) installs Benchpark, the extension, Systems and
-[two runnable examples](examples/benchmarks.yaml). Choose HPL
-for a quick GPU check or Llama for inference. Neither requires a separate
-Apps checkout, a `-C` option or a prebuilt local image. Workspace setup
-prepares the image and inputs for the example you choose.
+[both examples](examples/benchmarks.yaml). You can install and list them
+on a CPU-only Linux host. For a first GPU run, choose one row below.
+Workspace setup prepares the images. Neither example needs a separate
+Apps checkout, a prebuilt local image or manual Core integration.
 
-| Installed experiment | Hardware | First check |
+| Example | Hardware for a run | What to check |
 |---|---|---|
-| [`bp_examples.hpl`](examples/README.md) | Linux x86-64, one NVIDIA GPU | A small linear solve and a passing residual check |
-| [`bp_examples.mlperf-inference-edge-v6-1-llama3-1-8b`](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md) | One compatible NVIDIA or AMD GPU | 64 Offline samples with Llama 3.1 8B Instruct |
+| [HPL](examples/README.md#run-hpl) | Linux x86-64, one NVIDIA GPU | One rank, a 4096 × 4096 solve and a passing residual check |
+| [Llama 3.1 8B Instruct](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md) | One BF16-capable GPU on a supported stack. NVIDIA on Linux x86-64 or Arm64, AMD on Linux x86-64 | 64 Offline samples in the short inference test |
+
+## Prerequisites
+
+Use **Bash on Linux**. Paste one block at a time in the same shell and stop
+if a command fails. The examples below use `$HOME` for private storage.
+On a cluster, use a filesystem mounted at the same path on setup and
+compute nodes. If needed, replace `$HOME` in the `mktemp` commands with
+your private shared directory.
+
+| Before installation | Requirement |
+|---|---|
+| Tools | Git, Bash and standard Linux utilities, including `mktemp` |
+| Python | [Python 3.10 or later](pyproject.toml) with `venv` and `ensurepip`. We recommend 3.12. To choose another interpreter, export `PYTHON` with its absolute path before the check below. |
+| Downloads | Git access to this repository and the pinned Benchpark, Ramble, Spack and spack-packages revisions on GitHub or a mirror. pip needs a package index or local wheels for the build and runtime dependencies. |
+| Storage | An existing writable parent directory with execution and symlinks enabled. Use absolute paths without whitespace or colons. Leave room for images, build files and inputs before a real run. |
+
+**SingularityCE 4.1.1** hosts need one extra check before installation.
+If `/usr/bin/singularity` reports this version, the installer downloads and
+verifies x86-64 PRoot 5.4.1 from GitHub Releases unless you supply it via
+`RCLOUD_PROOT_X86_64`. See [RCloud build requirements](examples/rcloud/README.md#what-installation-provides)
+for offline installs and Arm builds.
+
+```bash
+git --version &&
+"${PYTHON:-python3}" -IB -c '
+import ensurepip, sys, venv
+print(sys.executable, sys.version.split()[0])
+if sys.version_info < (3, 10):
+    sys.exit("Python 3.10 or later required")
+'
+```
 
 ## Install
 
-### Prerequisites
+### Get this version
 
-Use the source checkout for the revision you intend to install. Record
-its commit with `git rev-parse HEAD` before installing. This development
-snapshot retains the package version embedded in the bundled worker.
+Clone the distribution branch shown below. If you already have this revision,
+start at [Install and activate](#install-and-activate) in its root directory.
+Keep the Git commit with your results. This snapshot retains the bundled
+worker's package version, so the version alone cannot identify your checkout.
 
-A CPU-only Linux host is enough to install and list the examples. The
-installer creates its own Python environment and registers both examples.
-See [Run an installed example](#run-an-installed-example) for the GPU,
-container runtime and input requirements that apply after installation.
-
-| Check | Before running `./install.sh` |
-|---|---|
-| Shell and tools | Use Bash, Git and standard Linux utilities. Start in the root of this checkout. |
-| Python | [Python 3.10 or newer](pyproject.toml) with `venv` able to install pip. We recommend 3.12. The installer uses `python3` unless you export `PYTHON` with the absolute path to another interpreter. |
-| Downloads | Git needs the pinned commits of Benchpark, Ramble, Spack and spack-packages from GitHub or a mirror. Provide pip with an index or local wheels for the build and runtime dependencies. |
-| Installation directory | Use a **new absolute path** without whitespace or colons under an existing writable directory. Allow symlinks and execution. On a cluster, use a private directory visible at the same path on the compute nodes. |
-
-**SingularityCE 4.1.1 hosts.** If `/usr/bin/singularity` reports this
-version, the installer downloads x86-64 PRoot 5.4.1 from GitHub Releases
-unless you supply the approved binary via `RCLOUD_PROOT_X86_64`. This
-happens before you choose a System. For Arm builds and offline options,
-see the [RCloud build requirements](examples/rcloud/README.md#what-installation-provides).
+```bash
+src=$(mktemp -d "$HOME/benchpark-src.XXXXXXXX") &&
+git clone --single-branch --branch dev/sync-container-distribution-20261226 \
+  https://github.com/R-CCS-HPBD/benchpark-container-extension.git "$src" &&
+cd "$src" &&
+git rev-parse HEAD
+```
 
 ### Install and activate
 
-This optional check shows the Git and Python versions and checks that
-Python can import `venv` and `ensurepip`.
+Run this block from the repository root. `mktemp` creates a fresh parent
+so the installer can create `install` and its Python environment inside it.
+An existing prefix is rejected. After a failed install, keep the logs and
+rerun the block with a new parent.
 
 ```bash
-git --version
-"${PYTHON:-python3}" -IB -c 'import sys, venv, ensurepip; print(sys.executable, sys.version.split()[0])'
-```
-
-Stop if a command fails. The installer creates the prefix itself.
-Use a fresh path if a previous install left a partial directory.
-
-```bash
-PREFIX="$HOME/benchpark-110"
-./install.sh --prefix "$PREFIX"
-```
-
-After installation succeeds, activate this prefix in the current shell.
-In each new shell, set `PREFIX` to the same directory before activation.
-
-```bash
+base=$(mktemp -d "$HOME/benchpark.XXXXXXXX") &&
+PREFIX="$base/install" &&
+./install.sh --prefix "$PREFIX" &&
 source "$PREFIX/activate.sh"
-command -v benchpark
-benchpark list systems
-benchpark list benchmarks
+```
+
+Save the `source` command printed by the installer. Run it in each new Bash
+shell to reuse this installation. Keep the prefix at its original path.
+
+```bash
+command -v benchpark &&
+benchpark list systems &&
+benchpark list benchmarks &&
 benchpark list experiments
 ```
 
-Check that `benchpark` resolves to `$PREFIX/core/bin/benchpark`
-and both experiment names appear under `Container Experiments`. If an alias
-or function shadows the command, inspect `type -a benchpark` in that shell.
-Keep the `bp_examples.` prefix when selecting an experiment. In particular,
-`bp_examples.hpl` selects the bundled GPU example even when native HPL or
-an external HPL is also available.
+The command should resolve to `$PREFIX/core/bin/benchpark`. If activation
+reports a shadowed command, check `type -a benchpark` for an alias or
+function. Look for both names under **Container Experiments**.
 
-## Run an installed example
+- `bp_examples.hpl`
+- `bp_examples.mlperf-inference-edge-v6-1-llama3-1-8b`
 
-### 1. Initialize a System
+Keep the `bp_examples.` prefix to distinguish these experiments from
+native HPL and other providers. **For an installation check, you can stop here.**
+To preview a script without a GPU, [start a fresh work directory](#choose-a-system),
+choose Local NVIDIA and one example, then stop after [the dry run](#preview-without-running).
 
-Use a fresh work directory outside the installation. The local commands
-below assume Linux x86-64, one visible NVIDIA GPU and Apptainer with
-support for a disposable writable tmpfs root.
+## Choose a system
+
+Start a **fresh working directory** outside the installation for each example.
+Then run **one** of the three System blocks. Each creates `system` and sets
+the backend used by Llama.
 
 ```bash
 work=$(mktemp -d "$HOME/benchpark-example.XXXXXXXX") && cd "$work"
+```
+
+### Local NVIDIA GPU
+
+Use this for HPL or Llama. The [local System](examples/systems/local-gpu/system.py)
+requires Linux with `uname -m` reporting `x86_64`. A real run needs one
+visible GPU, compatible drivers and Apptainer with support for a disposable
+writable tmpfs root.
+
+```bash
+backend=cuda
 benchpark system init --dest=system bp_examples.local-gpu \
   gpu_passthrough=nvidia image_cache="$PWD/images"
 ```
 
-For **RCloud**, use a new directory on shared storage and replace the local
-System command with the [RCloud setup for your queue](examples/rcloud/README.md).
-Keep the destination named `system`.
+### Local AMD GPU
 
-For **local AMD GPUs**, use the Llama example
-with `gpu_passthrough=amd`, the correct `rocm_target` for your GPU and
-`+rocm` in place of `+cuda`.
+Choose Llama. The local OS and Apptainer requirements above also apply.
+The example uses `gfx950`. Change `rocm_target` to match your GPU and
+check that the [ROCm stack](examples/shared/container/software-stacks/ubuntu2404-amd64-rocm722-vllm0.22.0-r1.yaml)
+supports it.
 
-### 2. Choose one installed example
+```bash
+backend=rocm
+benchpark system init --dest=system bp_examples.local-gpu \
+  gpu_passthrough=amd rocm_target=gfx950 image_cache="$PWD/images"
+```
 
-Run **one** of the following commands. Both use the destination `trial`.
-To try the other example, activate the same installation in a fresh shell
-and start at step 1 in a new directory.
+### RCloud Slurm
 
-**HPL** is the shortest check. Setup needs access to NVIDIA HPC Benchmarks
-26.11 on `nvcr.io`. This small, single-rank problem tests the execution
-path. Use a larger, suitably tuned problem for throughput measurements.
+This example uses the shared B300 queue and SingularityCE. Keep the
+installation, working directory and image cache on shared storage. For other
+queues, check the [account and build requirements](examples/rcloud/README.md)
+and keep `--dest=system`. HPL requires an x86-64 compute node.
+
+```bash
+backend=cuda
+mkdir images &&
+benchpark system init --dest=system rcloud.b300 \
+  slurm_node_access=shared image_cache="$PWD/images"
+```
+
+## Choose an example
+
+Run **one** block. Both create `system/trial`. To try the other example,
+activate the same installation in a fresh shell and
+[create a new working directory](#choose-a-system).
+
+### HPL
+
+The [HPL recipe](examples/experiments/hpl/resources/container/recipes/smoke.yaml)
+uses NVIDIA HPC Benchmarks 26.11. Real setup needs permission and network
+access to `nvcr.io` to obtain the pinned image and convert it to SIF.
+This small problem checks the execution path. Use a tuned problem to
+measure throughput.
 
 ```bash
 benchpark experiment init --dest=trial system \
@@ -116,476 +175,346 @@ benchpark experiment init --dest=trial system \
   n=4096 nb=256 p=1 q=1
 ```
 
-**Llama 3.1 8B Instruct** requires authorized model access and a supported
-image build environment. Follow the [model and dataset instructions](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
-before initialization if you use a local model. Otherwise supply credentials
-only during workspace setup. The test profile checks the inference path.
-It does not establish accuracy or MLPerf submission eligibility.
+### Llama 3.1 8B Instruct
+
+Read the [model and dataset instructions](examples/experiments/mlperf-inference-edge-v6-1-llama3-1-8b/README.md)
+first. You need authorized access to the model. For an existing local copy,
+[configure the model path](#external-inputs) **before** this command.
+For a download, supply `HF_TOKEN` only at the real workspace setup step.
+The test profile checks inference. It does not establish accuracy or
+MLPerf submission eligibility.
 
 ```bash
 benchpark experiment init --dest=trial system \
-  bp_examples.mlperf-inference-edge-v6-1-llama3-1-8b +container +cuda \
+  bp_examples.mlperf-inference-edge-v6-1-llama3-1-8b +container "+$backend" \
   scenario=Offline workload=offline provisioning=recipe exec_mode=test measurement=PerformanceOnly
 ```
 
-### 3. Prepare the workspace and run
+## Prepare and run
 
-The first setup can take time and disk space for downloads and image
-preparation. Follow site policy for the setup node.
+Create the workspace and load its Ramble environment.
 
 ```bash
-benchpark setup system/trial "$PWD/run"
-cd run
-source setup.sh
+benchpark setup system/trial "$PWD/run" &&
+cd run &&
+source ./setup.sh &&
 ws="$PWD/system/trial/workspace"
+```
+
+### Preview without running
+
+For a CPU-only check on Linux x86-64, use the local NVIDIA definition
+and either example. To generate the script and print its path without
+preparing images or running the benchmark, run this block and **stop here**.
+For a real run, skip this block or start in a fresh work directory.
+
+```bash
+ramble --workspace-dir "$ws" workspace setup --dry-run &&
+ls "$ws"/experiments/*/*/*/execute_experiment
+```
+
+### Prepare the image and inputs
+
+Use an authorized setup node. The first setup downloads and verifies
+inputs and can take substantial time and disk space. Llama also builds
+the stack and LoadGen. If the model needs authentication, use your site's
+secret mechanism for this step only. Keep credentials out of commands
+and configuration. Unset `HF_TOKEN` after setup, even if it fails.
+
+```bash
 ramble --workspace-dir "$ws" workspace setup
 ```
 
-After setup succeeds, remove setup-only credentials before execution.
-If you set `HF_TOKEN`, run `unset HF_TOKEN`.
+### Run or submit the job
+
+Continue **only after a successful real setup**. The next command runs
+locally or submits a Slurm job, depending on your System.
 
 ```bash
+unset HF_TOKEN &&
 ramble --workspace-dir "$ws" on
 ```
 
-**On Slurm, wait for the job and its steps to finish successfully before
-analysis.** Check the scheduler exit codes for the submitted job ID.
-A successful submission only confirms that the scheduler accepted the script.
+On Slurm, **wait for the job and its steps to finish successfully**.
+Check the scheduler exit codes for the submitted job ID before analysis.
+A successful submission confirms receipt only.
 
 For Systems with `resource_limits`, setup checks the generated script and
-`ramble on` checks it again before submission. If setup fails, a script and
-a `SETUP` status may remain. Inspect the diagnostic and recreate the workspace
-from the corrected inputs. Never submit the leftover script directly.
-Existing workspaces keep their pinned worker. These checks cover the
-standard generated worker line, its failure handling and supported output
-forms. Check the final job status separately.
+`ramble on` checks it again before submission. The checks cover the standard
+worker line, its failure handling and supported output forms. If setup fails,
+a script and `SETUP` status may remain. Inspect the diagnostic and recreate
+the workspace from corrected inputs. Never submit a leftover script directly.
+Existing workspaces keep their pinned worker.
 
-### 4. Inspect the result and the execution record
+## Check results
 
-For a fresh workspace with one completed attempt, run the following in
-the same shell. If you ran multiple attempts, use the path for the intended
-attempt from `benchpark cer list` in place of the wildcard.
+After the run finishes, analyze it in the same shell. Check the individual
+experiment even when the analysis command succeeds.
 
 ```bash
-ramble --workspace-dir "$ws" workspace analyze -f json
-cat "$ws/results.latest.json"
+ramble --workspace-dir "$ws" workspace analyze -f json &&
+cat "$ws/results.latest.json" &&
 benchpark cer list "$ws/.benchpark-extensions/runs"
-benchpark cer validate "$ws"/.benchpark-extensions/runs/*/*/cer.json
 ```
 
-| Question | Where to check |
-|---|---|
-| Did execution finish? | Check the command or scheduler exit status, the [example exit log](examples/README.md#interpreting-sample-results) and CER `execution_status`. |
-| What ran? | The CER records the attempt, software, inputs and observed host information. Validation checks the recorded evidence. Use `benchpark cer diff` to compare two records. |
-| Did analysis succeed? | Check the individual experiment for `RAMBLE_STATUS` and `EXPERIMENT_STATUS` equal to `SUCCESS`. |
-| Are the measurements usable under the application's rules? | Match the attempt and check `BPCE_MEASUREMENT` in the Ramble row and `measurement_adoption` from validation. |
+The next block validates the single finished attempt in this walkthrough.
+If there are multiple records, pass the intended `path` from the list to
+`benchpark cer validate` instead.
 
-In `results.latest.json`, look for the following measurements.
+```bash
+records=("$ws"/.benchpark-extensions/runs/*/*/cer.json)
+if (( ${#records[@]} == 1 )) && [[ -f "${records[0]}" ]]; then
+  benchpark cer validate "${records[0]}"
+else
+  echo 'Expected one finished attempt. Check the paths from benchpark cer list.' >&2
+fi
+```
+
+| Question | What to inspect |
+|---|---|
+| Did the run finish? | Check the command or scheduler exit status, the [example exit log](examples/README.md#interpreting-sample-results) and `execution_status` from validation. |
+| Is the record intact? | Check `valid_record_structure` and `recorded_files_verified`. A valid record can describe a failed run. |
+| Did analysis succeed? | Check the individual `RAMBLE_STATUS` and `EXPERIMENT_STATUS` in `results.latest.json` for `SUCCESS`. |
+| Which values can I use? | Match the attempt ID. Check `BPCE_MEASUREMENT` in the result row and `measurement_adoption` in the validation output. |
 
 - **HPL** reports `hpl_n` (4096), `hpl_nb` (256), `hpl_time` and
-  `hpl_gflops`. Check the residual in the [HPL output](examples/README.md#run-hpl).
+  `hpl_gflops`. Check `BPCE_HPL_RESIDUAL=PASSED` and the [HPL output](examples/README.md#run-hpl).
 - **Llama** reports `samples_completed` (64 in test mode),
   `samples_per_second` and `tokens_per_second`.
 
-Use the matching `ADOPTED` values and units for that attempt. `REJECTED`
-indicates a conflict or failure. `UNVERIFIABLE` can mean missing evidence
-or an external application without a measurement contract. A valid CER can
-still describe a failed run or an unverifiable measurement.
+`ADOPTED` applies to one attempt under the application's checks. Use the
+values and units from that attempt. `REJECTED` indicates a conflict or failure.
+`UNVERIFIABLE` can mean missing evidence or an application without
+a measurement contract. CER validation alone cannot establish measurement
+quality or scientific equivalence.
 
 Ramble's raw mean can include rejected repeats. Check each repeat before
 reporting an aggregate. If a text analysis leaves JSON from an earlier
 attempt, repeat the JSON analysis above without rerunning the benchmark.
-For archived Edge records without a context declaration, validation uses
-the known Application versions supplied by Apps. An unknown version is
-unverifiable even if both result views agree.
 
-## Connect external benchmark sources once
+## Execution records
 
-This step is optional. Use it to add definitions beyond the two installed
-examples. The matching Apps registration tool installs a small locator
-provider. Keep the Apps checkout available at its registered path. Run
-these commands in the activated environment with `PREFIX` set to the
-installation directory.
+The extension keeps successful and failed attempts separately. A CER ties
+a finished attempt to its inputs, selected benchmark sources, revision
+and local changes, frozen plan, observations and file hashes. An interrupted
+attempt may have only `started.json`. In that case `benchpark cer list`
+reports `INCOMPLETE`.
+
+### Inspect, export and compare
+
+After [checking a single attempt](#check-results), use its path to inspect
+or export the record. An export writes the record only. Keep the original
+attempt and its evidence files together for validation.
 
 ```bash
-python /path/to/apps/tools/benchpark_apps.py register --benchpark-root "$PREFIX/core"
-benchpark list benchmarks
-benchpark list experiments
+if (( ${#records[@]} == 1 )) && [[ -f "${records[0]}" ]]; then
+  benchpark cer show "${records[0]}" &&
+  out=$(mktemp -d "$HOME/benchpark-cer.XXXXXXXX") &&
+  benchpark cer export "${records[0]}" --output "$out/cer.json"
+fi
 ```
 
-The next ordinary Benchpark command discovers new standard
-benchmark directories. When names overlap, use the qualified name
-shown by the list command to select the intended provider.
+For a workspace with exactly two finished attempts, list them and compare
+the files in the order shown by `printf`. The glob orders paths by name,
+which can differ from execution order. With more attempts, pass the two
+chosen paths to `benchpark cer diff`.
 
-For experiments that select a Catalog image, choose a compatible release and
-runtime (Apptainer, SingularityCE or Docker) for the System. GPU experiments
-select exactly one backend, `+cuda` for NVIDIA or `+rocm` for AMD. The
-experiment, System and artifact must agree. The extension will not silently
-substitute a runtime or accelerator. There is no separate `benchpark container setup`
-command. An MPI launcher alone does not define an MPI experiment.
-
-## External artifact mapping
-
-A Benchpark System describes machine and execution capability. It does not own
-user/site-specific physical locations for datasets, model weights, or similar
-external inputs.
-
-Here is an example of an experiment's logical artifact declaration.
-
-```python
-{
-    "name": "dataset",
-    "kind": "workload",
-    "artifact": "datasets:{workload}",
-    "target": "/workload/cifar10",
-}
+```bash
+records=("$ws"/.benchpark-extensions/runs/*/*/cer.json)
+if (( ${#records[@]} == 2 )); then
+  printf '%s\n' "${records[@]}"
+  benchpark cer diff "${records[0]}" "${records[1]}"
+else
+  benchpark cer list "$ws/.benchpark-extensions/runs"
+fi
 ```
 
-An Artifact Mapping file supplies physical locations independently.
+### What the record covers
+
+| Evidence | Meaning |
+|---|---|
+| `condition_id`, `plan_sha256` | Identity of the condition and frozen execution plan. Collectors leave both unchanged. |
+| `record_sha256` | Digest of the finalized record. Validation also checks the referenced evidence files. |
+| Host and hardware | OS name, kernel release, CPU architecture, memory, device visibility and available accelerator observations. |
+| Container | Runtime and executable identity, image, catalog selection when applicable, GPU passthrough, mounts and declared environment names. |
+| Inputs | Logical artifact IDs, resolved paths and mount targets, mapping source and digest, pinned and observed content identities where available. |
+
+On NVIDIA, `nvidia-smi` can report UUIDs, PCI bus IDs, names, driver versions,
+memory, P-states, power limits and clocks. On AMD, the collector uses
+`amd-smi` JSON when available and can fall back to `rocminfo` for identity.
+Dynamic readings are post-execution snapshots. Collector errors can leave
+partial observations without changing the benchmark exit result. The
+record includes hashes of retained collector outputs under `cer-evidence/`.
+
+For older Edge results that lack a context declaration, validation checks
+[known Application versions](examples/legacy-measurement-contexts.json).
+Agreement between result views alone cannot verify an unknown version.
+
+## External inputs
+
+**Optional for Llama.** To use an authorized local model, save the following
+as `artifact-mapping.yaml` in your fresh working directory. Replace the
+sample path with the absolute directory containing the required revision.
+Skip this section to use the normal download path.
 
 ```yaml
 schema_version: 1
 artifacts:
-  datasets:cifar10:
-    path: /data/artifacts/datasets/cifar10
-    kind: workload
-
-  models:qwen3-0.6b:
-    path: /shared/models/qwen3-0.6b
+  models:llama3-1-8b-instruct:
+    path: /shared/models/llama3-1-8b-instruct
     kind: model
-    revision: e6de...
+    revision: 0e9e39f249a16976918f6564b8830bc894c89659
 ```
 
-Select the file before experiment initialization.
+Select the file from that directory **before** `benchpark experiment init`,
+then return to [Llama](#llama-31-8b-instruct). Setup verifies the model
+against the same manifest and still obtains the separate dataset.
 
 ```bash
-export BPCE_ARTIFACT_CONFIG=/absolute/path/to/artifact-mapping.yaml
+export BPCE_ARTIFACT_CONFIG="$PWD/artifact-mapping.yaml"
 ```
 
-Artifact paths must be absolute and logical external inputs are mounted
-read-only. Optional `kind` and `revision` declarations are checked and
-incompatible declarations fail closed.
+The experiment names logical inputs, such as `datasets:{workload}`.
+The mapping supplies user or site paths independently of the System.
+Mapped inputs are mounted read-only. The extension checks declared kinds
+and required revisions. Existing Systems with `artifact_roots` remain supported.
+Unset `BPCE_ARTIFACT_CONFIG` in shells where the mapping should no longer apply.
 
-Existing Systems using `artifact_roots` remain supported as a legacy
-compatibility path. New Systems should not encode user/site-specific dataset or
-model locations.
+## Additional benchmarks
 
-The resolved plan and CER retain the logical artifact ID, Artifact Mapping
-source and SHA256, resolved path, mount target, and pinned/observed content
-identity.
-
-## CER and source retention
-
-The record retains the selected benchmark sources, revision and local changes,
-file hashes, managed input identities and available host observations.
-Clock and power readings are post-execution snapshots. Collector errors are
-reported separately from the benchmark exit result. Validation cannot establish
-equal performance or capture all dynamic dependencies.
-
-For example, set `first` and `second` to the absolute paths of two CER files.
-Use the differences to investigate changes in recorded conditions.
+**Optional.** If you have a compatible Apps checkout, activate this
+installation and run the following once **from the Apps checkout root**.
+The first command installs a locator in the installer's virtual environment.
+Keep the Apps checkout at its registered path. The next Benchpark command
+discovers new standard benchmark directories.
 
 ```bash
-benchpark cer show "$first"
-benchpark cer diff "$first" "$second"
+python tools/benchpark_apps.py register --benchpark-root "$(dirname "$VIRTUAL_ENV")/core" &&
+benchpark list benchmarks &&
+benchpark list experiments
 ```
 
-## Integration and repository layout
+When names overlap, use the qualified experiment name in the list.
+Choose a compatible System, runtime and image. GPU experiments select
+`+cuda` for NVIDIA or `+rocm` for AMD. The System and image must agree
+on the runtime (Apptainer, SingularityCE or Docker) and accelerator.
+An MPI launcher alone does not define an MPI experiment. Use the ordinary
+`benchpark setup` command.
 
-The installer fetches Benchpark Core at
-`103a8dfb95ceacd4a184f4216a4e24ebde932157`, applies the integration and
-Slurm patches inside the prefix and installs this checkout's extension,
-Systems and examples. It leaves host drivers and scheduler configuration
-to the site.
+## Image catalog
 
-### Integrating with an existing Core checkout
+Use a catalog for experiments that select a registered SIF or OCI release.
+The bundled recipes already select their images. Within a catalog, an
+image name and release identify immutable content.
 
-The package can also be installed into a dedicated venv for development.
-A package install alone leaves Core unpatched and the examples unregistered.
-The commands below cover the generic integration patch only. Use the installer
-above for the complete example environment, including Slurm support.
-Apply changes only to an isolated development checkout. The patch generator
-checks supported Core layouts before writing the patch.
+### Create a catalog
+
+The default registration file is `~/benchpark-containers/catalogs.yaml`.
+This walkthrough creates a separate catalog with its own configuration.
+Keep `BPCE_CONFIG` set while using it. Save the printed path to select
+it again in a new shell.
 
 ```bash
-python -m pip install .
-python tools/patch_core.py "$CORE" --output "$PWD/integration.patch"
-git -C "$CORE" apply --check "$PWD/integration.patch"
-git -C "$CORE" apply "$PWD/integration.patch"
+catalog_dir=$(mktemp -d "$HOME/benchpark-catalog.XXXXXXXX") &&
+export BPCE_CONFIG="$catalog_dir/catalogs.yaml" &&
+benchpark container catalog init "$catalog_dir/personal" --name personal &&
+benchpark container catalog add "$catalog_dir/personal" --name personal &&
+benchpark container catalog list &&
+printf 'export BPCE_CONFIG=%q\n' "$BPCE_CONFIG"
 ```
-
-For a known earlier generic seam, including v1.2, use
-`--upgrade-repositories` when generating a fresh patch. The generic patch
-leaves Apps paths and machine settings out of Benchpark configuration.
-
-## Repository layout
-
-```text
-benchpark-container-extension/
-├── core/
-│   └── files/                     # generic Benchpark plugin-seam payload
-├── examples/                     # GPU walkthrough and optional RCloud Systems
-├── install.sh                    # private installation in a fresh prefix
-├── src/
-│   ├── benchpark_container/       # container execution and CER
-│   ├── benchpark_integration/     # Benchpark integration API
-│   └── benchpark_tuning/          # tuning integration
-├── tools/
-│   ├── audit_additive_patch.py    # check Core integration changes
-│   ├── slurm-node-access.patch    # shared-node policy
-│   └── patch_core.py              # generate Benchpark integration patch
-├── LICENSE
-├── MANIFEST.in
-├── NOTICE
-├── pyproject.toml
-└── README.md
-```
-
-`core/` is **not** a copy of Benchpark. It contains the small generic
-integration seam consumed by `tools/patch_core.py`.
-
-`src/benchpark_container/resources/runtime.pyz` is the portable node-side
-worker shipped with the extension.
-
-## Catalog walkthrough
-
-The bundled examples prepare their own images. Use a Catalog for
-experiments that select a registered SIF or OCI release. Importing OCI
-images into managed storage requires `skopeo`.
-
-### Create a Catalog
-
-The default visible Catalog registration file is:
-
-```text
-~/benchpark-containers/catalogs.yaml
-```
-
-A different registration file can be selected with `BPCE_CONFIG`.
-Set it before creating or registering Catalogs:
-
-```bash
-export BPCE_CONFIG="$HOME/benchpark-containers/catalogs.yaml"
-```
-
-Create and register a Catalog:
-
-```bash
-benchpark container catalog init \
-  "$HOME/benchpark-containers/personal" \
-  --name personal
-
-benchpark container catalog add \
-  "$HOME/benchpark-containers/personal" \
-  --name personal
-
-benchpark container catalog list
-```
-
-The Catalog alias must be visible before registering container releases.
 
 ### Register a SIF release
 
-```bash
-SIF=/absolute/path/to/common-base.sif
-SIF_SHA256=$(sha256sum "$SIF" | awk '{print $1}')
+Run this example in a directory containing a trusted, regular file named
+`common-base.sif`. It assumes a Linux x86-64 NVIDIA image with Python 3
+and Bash for Apptainer. Adjust the platform, accelerator, runtime and
+tools to match the actual image. Verify the image source separately.
 
+```bash
 benchpark container register \
-  --catalog personal \
-  --name common-base \
-  --release r1 \
-  --kind sif \
-  --source "$SIF" \
-  --sha256 "$SIF_SHA256" \
-  --platform linux/arm64 \
-  --accelerator nvidia \
-  --runtime apptainer \
-  --python python3 \
-  --shell bash
+  --catalog personal --name common-base --release r1 \
+  --kind sif --source "$PWD/common-base.sif" \
+  --platform linux/amd64 --accelerator nvidia --runtime apptainer \
+  --python python3 --shell bash
 ```
 
-Inspect and validate the retained artifact:
+Registration computes the SIF digest, copies the image into managed
+storage and verifies it. Supply `--sha256` with a trusted SHA-256 digest
+to check against an independent value. You can now validate the
+retained image independently of the original file.
 
 ```bash
-benchpark container list
-
-benchpark container show \
-  personal:common-base \
-  --release r1
-
-benchpark container validate \
-  personal:common-base \
-  --release r1
+benchpark container list &&
+benchpark container show personal:common-base --release r1 &&
+benchpark container validate personal:common-base --release r1
 ```
 
-## Container Catalog and Managed Artifacts
+### OCI and run-local software
 
-A Catalog release is immutable: `name + release` identifies one logical retained base environment.
+Importing OCI content requires `skopeo`. Use a digest or an explicit
+tag that can be resolved and pinned during registration. Avoid implicit
+`latest`. The original reference and `source_digest` identify the source.
+The managed identity and `stored_digest` identify the retained content.
+Execution uses the retained release without resolving the tag again.
 
-### SIF
+Run-specific requirements, setup scripts and helper tools are prepared
+separately under paths such as `/bpce/python` and `/bpce/tools`. They use
+the declared base tools and leave the managed image unchanged.
 
-Registered SIF content is copied into managed storage and verified by hash.
+## Integration
 
-After successful registration, the original source path is provenance rather than an execution dependency.
+The installer fetches Benchpark Core at
+`103a8dfb95ceacd4a184f4216a4e24ebde932157`, applies the integration and
+Slurm patches inside the prefix and checks Ramble, Spack and spack-packages
+against Core's pinned revisions. Host drivers and scheduler configuration
+remain the site's responsibility.
 
-### OCI
+| Path | Role |
+|---|---|
+| [install.sh](install.sh) and [examples](examples/README.md) | Private installation, local GPU and RCloud Systems, HPL and Llama |
+| [core/files](core/files) and [tools](tools) | Core integration files, patch generator, audit tool and Slurm patch. Core itself is fetched during installation. |
+| [benchpark_integration](src/benchpark_integration) | Benchpark integration API and repository discovery |
+| [benchpark_container](src/benchpark_container) | Container execution, [node worker](src/benchpark_container/resources/runtime.pyz) and execution records |
+| [benchpark_tuning](src/benchpark_tuning) | Tuning integration |
 
-Managed OCI registration retains the required OCI content in filesystem-managed storage.
+### Reviewing the Core patch
 
-An explicit mutable tag may be accepted as registration input only when it is resolved and pinned during registration. Execution does not silently re-resolve the tag.
-
-Do not rely on implicit `latest`.
-
-For OCI artifacts, source identity and retained identity are intentionally separate:
-
-```text
-origin / source_digest    -> source provenance
-identity / stored_digest  -> retained managed artifact
-```
-
-## Run-local software additions
-
-The managed base artifact remains immutable.
-
-Experiment-specific additions are prepared separately, including:
-
-```text
-/bpce/python
-/bpce/tools
-```
-
-The base environment's declared Python, pip, and shell are used.
-
-Typical additions include pinned requirements, setup scripts, and benchmark helper tools.
-
-## Container Execution Record (CER)
-
-A CER records one concrete container execution attempt.
-
-Failed attempts are retained rather than overwritten.
-
-### Identity
-
-CER separates frozen execution identity from post-run observations:
-
-- `condition_id` — experiment condition
-- `plan_sha256` — frozen execution plan
-- collector output — additive post-run observations/evidence
-- `record_sha256` — finalized CER record hash
-
-Collectors do not change `condition_id` or `plan_sha256`.
-
-### Hardware provenance
-
-At finalization, the hardware collector records available host and accelerator information.
-
-For NVIDIA, `nvidia-smi` can provide:
-
-- GPU UUID
-- PCI bus ID
-- GPU name
-- driver version
-- reported memory
-- final P-state/power-limit/clock observations when available
-
-For AMD, the collector uses `amd-smi` JSON commands when available and falls back to `rocminfo` for accelerator identity when needed.
-
-Dynamic GPU values are **post-execution snapshots**, not time-series telemetry.
-
-### Container provenance
-
-The container collector summarizes the already-resolved/observed execution state, including:
-
-- runtime name/version
-- runtime executable identity
-- image kind/identity
-- logical Catalog image/release
-- managed selection information
-- GPU passthrough mode
-- mounts
-- declared execution-environment names
-- logical external artifact IDs and resolved paths
-- Artifact Mapping source and mapping-file SHA256
-- pinned and observed external artifact file/tree hashes
-
-### Collector failures
-
-Collector failures do not rewrite the benchmark verdict.
-
-A benchmark that completed successfully remains completed even if a provenance collector fails. The CER records the collection error and can report a partial collection state.
-
-Collectors are additive and cannot overwrite an existing CER field.
-
-### Evidence integrity
-
-Raw collector outputs are retained under the CER evidence area and included in the recorded file inventory with hashes.
-
-```text
-cer-evidence/
-└── hardware/
-    ├── nvidia/
-    └── amd/
-```
-
-Validate a CER and its recorded evidence with:
+For developers only. Installing the Python package alone leaves Core
+unpatched and the examples unregistered. The following optional check
+uses a fresh Core checkout and writes the generic patch outside it.
+Run it from the extension repository root. It does not modify your
+installed Core or apply the separate Slurm patch.
 
 ```bash
-benchpark cer validate /path/to/cer.json
+review=$(mktemp -d "$HOME/benchpark-patch.XXXXXXXX") &&
+git init -q "$review/core" &&
+git -C "$review/core" fetch --depth 1 --no-tags https://github.com/LLNL/benchpark.git \
+  103a8dfb95ceacd4a184f4216a4e24ebde932157 &&
+git -C "$review/core" checkout -q --detach FETCH_HEAD &&
+"${PYTHON:-python3}" -B tools/patch_core.py "$review/core" --output "$review/integration.patch" &&
+git -C "$review/core" apply --check "$review/integration.patch"
 ```
 
-Other CER commands:
+Inspect `$review/integration.patch` before applying it. To review an existing
+Core checkout instead, give `tools/patch_core.py` the path of an isolated
+copy and choose a new patch filename outside that copy. The generator
+supports `--upgrade-repositories` for known earlier integrations, including v1.2.
+Use [the installer](#install) for the full example environment.
 
-```bash
-benchpark cer list /path/to/workspace
-benchpark cer show /path/to/cer.json
+### Reproducibility boundaries
 
-benchpark cer diff \
-  /path/to/left/cer.json \
-  /path/to/right/cer.json
-
-benchpark cer export \
-  /path/to/cer.json \
-  --output /path/to/exported-cer.json
-```
-
-CER validation establishes record/evidence integrity within the implemented scope. It does not claim scientific equivalence between benchmark runs.
-
-## Reproducibility boundaries
-
-Within its managed scope, the extension is designed to preserve:
-
-- immutable Catalog releases
-- retained managed container content
-- explicit runtime selection
-- selected runtime/image identity
-- frozen condition/plan identity
-- run-local additions without base-image mutation
-- logical external artifact selection independently of System
-- Artifact Mapping provenance
-- pinned and observed external artifact content identity
-- separate successful and failed attempts
-- additive CER observations
-- hashed evidence
-- native Benchpark behavior when `+container` is absent
-
-The extension does not by itself guarantee:
-
-- identical performance across machines
-- scientific equivalence between runs
-- identical behavior across different container images
-- external package/registry availability
-- third-party licensing rights
-- container signature verification
-- managed-store backup
-- site scheduler/GPU configuration
-- continuous resource telemetry
-- automatic benchmark tuning
+The extension preserves managed inputs, runtime and image selection,
+recorded conditions and attempt evidence. Comparing records can reveal
+differences. It cannot establish identical performance across machines or
+images, scientific equivalence or the state of every dynamic dependency.
+Package and registry availability, third-party licenses, image signature
+verification, managed storage backups, site scheduling, continuous telemetry
+and automatic tuning are outside these checks.
 
 ## License
 
-Licensed under the Apache License, Version 2.0.
-
-See `LICENSE` and `NOTICE`.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE)
+and [NOTICE](NOTICE).
 
 -----
 
